@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	switchyard "github.com/NVIDIA-NeMo/Switchyard/bindings/go"
+
 	"yardmaster/internal/auth"
 	"yardmaster/internal/httpx"
 	"yardmaster/internal/metrics"
@@ -37,12 +39,6 @@ const (
 	// Streamed answers aren't limited; only the upload is.
 	BodyTimeout = 5 * time.Minute
 )
-
-// Session headers are checked in Switchyard's precedence order.
-var sessionHeaders = []string{
-	"X-Switchyard-Session-Id", "X-Claude-Code-Session-Id", "X-Nemo-Relay-Session-Id",
-	"X-Session-Id", "Session-Id",
-}
 
 // Identify returns the caller for a request, or an error to send back.
 type Identify func(r *http.Request) (*auth.Caller, error)
@@ -77,7 +73,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models})
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models, "models": []any{}})
 		return
 	}
 	if !routedPaths[r.URL.Path] || r.Method != http.MethodPost {
@@ -112,7 +108,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rec := &recorder{ResponseWriter: w, status: http.StatusOK}
 	var batch usage.Batch
 	answer, rejected := g.router.Invoke(r.Context(), routing.Invocation{
-		Path: r.URL.Path, Body: body, SessionID: sessionID(r, caller.Username), Stream: rec, Batch: &batch,
+		Path: r.URL.Path, Body: body, Metadata: routingMetadata(r.Header, caller.Username), Stream: rec, Batch: &batch,
 	})
 	if rejected != nil {
 		if rejected.RetryAfter != "" && rejected.Status == http.StatusTooManyRequests {
@@ -166,28 +162,53 @@ func readError(w http.ResponseWriter, r *http.Request, err error) (int, string) 
 	return http.StatusBadRequest, "the request body couldn't be read"
 }
 
-func sessionID(r *http.Request, username string) string {
-	for _, name := range sessionHeaders {
-		if value := strings.TrimSpace(r.Header.Get(name)); value != "" {
-			return username + ":" + value
+func routingMetadata(h http.Header, username string) switchyard.RequestMetadata {
+	var turn struct {
+		SessionID string `json:"session_id"`
+		ThreadID  string `json:"thread_id"`
+		Parent    string `json:"parent_thread_id"`
+		Source    string `json:"thread_source"`
+		Kind      string `json:"subagent_kind"`
+	}
+	_ = json.Unmarshal([]byte(h.Get("X-Codex-Turn-Metadata")), &turn)
+	first := func(values ...string) string {
+		for _, v := range values {
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
 		}
-	}
-	if session := codexSession(r.Header.Get("X-Codex-Turn-Metadata")); session != "" {
-		return username + ":" + session
-	}
-	return ""
-}
-
-// codexSession reads the session ID Codex puts inside its turn-metadata header.
-func codexSession(v string) string {
-	if v == "" {
 		return ""
 	}
-	var m struct {
-		SessionID string `json:"session_id"`
+	session := first(h.Get("X-Switchyard-Session-Id"), h.Get("X-Claude-Code-Session-Id"), h.Get("X-Nemo-Relay-Session-Id"), h.Get("X-Session-Id"), turn.SessionID, h.Get("Session-Id"))
+	if session != "" {
+		session = username + ":" + session
 	}
-	json.Unmarshal([]byte(v), &m)
-	return m.SessionID
+	agent := first(h.Get("X-Switchyard-Agent-Id"), h.Get("X-Claude-Code-Agent-Id"), h.Get("X-Nemo-Relay-Subagent-Id"), h.Get("X-Dynamo-Session-Id"), turn.ThreadID, h.Get("Thread-Id"))
+	parent := first(h.Get("X-Switchyard-Parent-Agent-Id"), h.Get("X-Dynamo-Parent-Session-Id"), turn.Parent, h.Get("X-Codex-Parent-Thread-Id"))
+	kind := first(turn.Kind, h.Get("X-OpenAI-Subagent"))
+	child := first(h.Get("X-Claude-Code-Agent-Id")) != "" || parent != "" && turn.Source == "subagent"
+	sub := child || kind != ""
+	explicit := headerBool(h.Get("X-Switchyard-Is-Subagent"))
+	if explicit != nil {
+		sub = *explicit
+	}
+	delegated := sub
+	if kind != "" {
+		delegated = sub && (kind == "collab_spawn" || kind == "thread_spawn" || kind == "review")
+	}
+	return switchyard.RequestMetadata{SessionID: session, AgentID: agent, IsSubagent: sub, IsDelegatedWork: delegated,
+		SessionFinal: headerBool(first(h.Get("X-Switchyard-Session-Final"), h.Get("X-Dynamo-Session-Final")))}
+}
+
+func headerBool(value string) *bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "1", "on", "yes":
+		return new(true)
+	case "false", "0", "off", "no":
+		return new(false)
+	default:
+		return nil
+	}
 }
 
 // writeError sends an error in the shape the caller's SDK expects: Anthropic's on
@@ -195,31 +216,42 @@ func codexSession(v string) string {
 func writeError(w http.ResponseWriter, r *http.Request, status int, code, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	w.Write(errorBody(r.URL.Path, code, msg))
+	w.Write(errorBody(r.URL.Path, status, code, msg))
 }
 
-func errorBody(path, code, msg string) []byte {
+func errorBody(path string, status int, code, msg string) []byte {
 	var v any
 	if strings.HasPrefix(path, "/v1/messages") {
-		v = map[string]any{"type": "error", "error": map[string]string{"type": anthropicType(code), "message": msg}}
+		v = map[string]any{"type": "error", "error": map[string]string{"type": anthropicType(status), "message": msg}}
 	} else {
-		v = map[string]any{"error": map[string]any{"message": msg, "type": code, "code": code}}
+		kind := code
+		if status >= 400 && status < 500 {
+			kind = "invalid_request_error"
+		}
+		v = map[string]any{"error": map[string]any{"message": msg, "type": kind, "code": code}}
 	}
 	b, _ := json.Marshal(v)
 	return b
 }
 
-func anthropicType(code string) string {
-	switch code {
-	case "invalid_api_key":
+func anthropicType(status int) string {
+	switch status {
+	case 401:
 		return "authentication_error"
-	case "not_found":
+	case 403:
+		return "permission_error"
+	case 404:
 		return "not_found_error"
-	case "invalid_request_error", "request_timeout":
-		return "invalid_request_error"
-	case "request_too_large":
+	case 413:
 		return "request_too_large"
+	case 429:
+		return "rate_limit_error"
+	case 529:
+		return "overloaded_error"
 	default:
+		if status >= 400 && status < 500 {
+			return "invalid_request_error"
+		}
 		return "api_error"
 	}
 }

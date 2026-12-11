@@ -16,6 +16,7 @@ import (
 	switchyard "github.com/NVIDIA-NeMo/Switchyard/bindings/go"
 
 	"yardmaster/internal/deploy"
+	"yardmaster/internal/jev"
 	"yardmaster/internal/secrets"
 	"yardmaster/internal/usage"
 )
@@ -62,8 +63,8 @@ func TestSDKDeploymentBufferedStreamAndRotation(t *testing.T) {
 	}
 	model := &deploy.Deployment{
 		Clients: []deploy.Client{
-			{Name: "a", BaseURL: provider.URL + "/v1", Format: "openai_chat", Auth: "key", KeyEnv: "FIXTURE_KEY"},
-			{Name: "b", BaseURL: provider.URL + "/v1", Format: "openai_chat", Auth: "key", KeyEnv: "FIXTURE_KEY"},
+			{Name: "a", BaseURL: provider.URL + "/v1/chat/completions", Format: "openai_chat", Auth: "key", KeyEnv: "FIXTURE_KEY"},
+			{Name: "b", BaseURL: provider.URL + "/v1/chat/completions", Format: "openai_chat", Auth: "key", KeyEnv: "FIXTURE_KEY"},
 		},
 		Targets: []deploy.Target{{Name: "first", Client: "a", ModelID: "provider-fixture"}, {Name: "second", Client: "b", ModelID: "provider-fixture"}},
 		Routes: []deploy.Route{
@@ -151,6 +152,77 @@ func TestRouteContracts(t *testing.T) {
 				}
 				if (calls > 0) != (spec.Type == deploy.RouteClassifier) {
 					t.Fatalf("unexpected callback count: %d", calls)
+				}
+			}
+		})
+	}
+}
+
+func TestClassifierRetryUsageAndFailOpen(t *testing.T) {
+	for _, mode := range []string{"retry", "deadline", "invalid verdict", "invalid chat verdict"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				switch {
+				case mode == "deadline" || mode == "retry" && n == 1:
+					delay := "0"
+					if mode == "deadline" {
+						delay = "60"
+					}
+					w.Header().Set("Retry-After", delay)
+					w.WriteHeader(503)
+				case mode == "invalid verdict":
+					fmt.Fprint(w, `{"answers":{},"usage":{"input_tokens":3}}`)
+				case mode == "invalid chat verdict":
+					fmt.Fprint(w, `{"id":"x","object":"chat.completion","created":1,"model":"judge","choices":[{"index":0,"message":{"role":"assistant","content":"bad verdict"},"finish_reason":"stop"}]}`)
+				default:
+					fmt.Fprint(w, `{"answers":{"success":{"noul":0.9},"rule":{"choice":"SUP-1"}}}`)
+				}
+			}))
+			defer provider.Close()
+			r := openFixtureRegistry(t)
+			r.jev = jev.New(provider.URL)
+			if err := r.SetKey("JUDGE_KEY", "fixture"); err != nil {
+				t.Fatal(err)
+			}
+			timeout := 5000
+			if mode == "deadline" {
+				timeout = 300
+			}
+			judge := deploy.Client{Name: "judge", Format: "jev", Auth: deploy.AuthKey, KeyEnv: "JUDGE_KEY", MaxRetries: new(1), TimeoutMS: &timeout}
+			if mode == "invalid chat verdict" {
+				judge.Format, judge.BaseURL = "openai_chat", provider.URL
+			}
+			if err := r.Apply(t.Context(), &deploy.Deployment{
+				Clients: []deploy.Client{judge, {Name: "answer", Format: "openai_chat", BaseURL: provider.URL, Auth: deploy.AuthNone}},
+				Targets: []deploy.Target{{Name: "judge", Client: "judge", ModelID: "jev-latest"}, {Name: "weak", Client: "answer", ModelID: "weak"}, {Name: "strong", Client: "answer", ModelID: "strong"}},
+				Routes:  []deploy.Route{{ID: "r", Name: "r", Type: deploy.RouteClassifier, BaseThreshold: new(0.5), ClassifierTarget: "judge", StrongTarget: "strong", WeakTarget: "weak", ClassifyTrigger: "every_request"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var batch usage.Batch
+			_, rejected := r.Invoke(t.Context(), Invocation{Path: "/v1/chat/completions", Body: []byte(`{"model":"r","messages":[{"role":"user","content":"Write a haiku."}]}`), Decide: true, Batch: &batch})
+			attempts := batch.Freeze(false)
+			if rejected != nil || len(attempts) != int(calls.Load()) || batch.FailOpen != (mode != "retry") {
+				t.Fatal("wrong classifier outcome", rejected, len(attempts), batch.FailOpen)
+			}
+			switch mode {
+			case "retry":
+				if len(attempts) != 2 || attempts[0].Status != 503 || attempts[1].Outcome != "success" || attempts[1].Usage != "unknown" || attempts[1].Tokens.Prompt != nil || !attempts[1].RetryRecovered {
+					t.Fatal("retry or missing usage recorded incorrectly")
+				}
+			case "deadline":
+				if len(attempts) != 1 || attempts[0].Status != 503 {
+					t.Fatal("dispatched after deadline")
+				}
+			case "invalid verdict":
+				if len(attempts) != 1 || attempts[0].Outcome != "protocol_error" || attempts[0].Usage != "final" {
+					t.Fatal("incomplete verdict or known usage recorded incorrectly")
+				}
+			case "invalid chat verdict":
+				if len(attempts) != 1 || attempts[0].Outcome != "success" {
+					t.Fatal("expected a successful provider dispatch")
 				}
 			}
 		})

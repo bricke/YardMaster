@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -119,9 +120,19 @@ func (r *Registry) build(model *deploy.Deployment) (*routerSet, keySnapshot, err
 			continue
 		}
 		base, err := url.Parse(spec.BaseURL)
-		if err != nil || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		if err != nil || base.Host == "" || base.User != nil || !validProviderQuery(base.RawQuery) || base.Fragment != "" {
 			set.close()
 			return nil, nil, fmt.Errorf("provider %q: invalid base URL", spec.Name)
+		}
+		// Store the API root so completion and auxiliary paths share one base.
+		path := strings.TrimRight(base.EscapedPath(), "/")
+		suffix := "/" + endpoint(spec.Format)
+		if root, full := strings.CutSuffix(path, suffix); full {
+			if spec.Format == "anthropic_messages" {
+				root += "/v1"
+			}
+			base.Path, _ = url.PathUnescape(root)
+			base.RawPath = root
 		}
 		set.clients[spec.Name] = client{spec: spec, url: base, http: &http.Client{
 			Transport:     http.DefaultTransport.(*http.Transport).Clone(),
@@ -150,6 +161,21 @@ func (r *Registry) build(model *deploy.Deployment) (*routerSet, keySnapshot, err
 		set.routes[spec.ID] = route
 	}
 	return set, keys, nil
+}
+
+// Query values are persisted in deployment history. Accept provider options with
+// known non-credential semantics.
+func validProviderQuery(raw string) bool {
+	values, err := url.ParseQuery(raw)
+	if err != nil {
+		return false
+	}
+	for name := range values {
+		if name != "api-version" {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Registry) resolveKeys(model *deploy.Deployment) (keySnapshot, error) {
@@ -300,6 +326,14 @@ func (r *Registry) Close() {
 	r.mutations.Unlock()
 }
 
+// KeySavedWarning reports that a key was stored but routing is still unavailable.
+type KeySavedWarning struct{ Err error }
+
+func (w *KeySavedWarning) Error() string {
+	return "Key saved. Deployment still unavailable: " + w.Err.Error()
+}
+func (w *KeySavedWarning) Unwrap() error { return w.Err }
+
 // SetKey persists an explicit key rotation and publishes it for all current references.
 func (r *Registry) SetKey(name, value string) error {
 	r.mutations.Lock()
@@ -309,11 +343,27 @@ func (r *Registry) SetKey(name, value string) error {
 		r.mu.Unlock()
 		return ErrStopping
 	}
+	saved, inactive := r.saved.Deployment, r.current == nil
 	activeKeys := r.currentKey
 	r.mu.Unlock()
 
 	if err := r.keys.Set(name, value); err != nil {
 		return err
+	}
+	if inactive && saved != nil {
+		set, snapshot, err := r.build(saved)
+		if err != nil {
+			return &KeySavedWarning{Err: err}
+		}
+		r.mu.Lock()
+		if r.ctx.Err() != nil {
+			r.mu.Unlock()
+			set.close()
+			return &KeySavedWarning{Err: ErrStopping}
+		}
+		r.current, r.currentKey = set, snapshot
+		r.mu.Unlock()
+		return nil
 	}
 	if _, referenced := activeKeys[name]; referenced {
 		snapshot := make(keySnapshot, len(activeKeys))

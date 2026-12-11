@@ -19,17 +19,19 @@ import (
 
 // Invocation contains only the caller input the router needs.
 type Invocation struct {
-	Path      string
-	Body      []byte
-	SessionID string
-	Decide    bool
-	Stream    http.ResponseWriter
-	Batch     *usage.Batch
+	Path     string
+	Body     []byte
+	Metadata switchyard.RequestMetadata
+	Decide   bool
+	Stream   http.ResponseWriter
+	Batch    *usage.Batch
 }
 
 type ModelInfo struct {
 	ID            string `json:"id"`
 	Object        string `json:"object"`
+	Created       int64  `json:"created"`
+	OwnedBy       string `json:"owned_by"`
 	ContextLength *int   `json:"context_length,omitempty"`
 }
 
@@ -40,7 +42,7 @@ func (r *Registry) Models() ([]ModelInfo, *Failure) {
 	}
 	models := make([]ModelInfo, 0, len(model.Routes))
 	for _, route := range model.Routes {
-		models = append(models, ModelInfo{ID: route.ID, Object: "model", ContextLength: route.ContextWindow})
+		models = append(models, ModelInfo{ID: route.ID, Object: "model", OwnedBy: "yardmaster", ContextLength: route.ContextWindow})
 	}
 	return models, nil
 }
@@ -139,7 +141,7 @@ func (r *Registry) Invoke(ctx context.Context, input Invocation) (json.RawMessag
 	if stream && input.Stream == nil && !input.Decide {
 		return nil, invalidInput("Streaming requires a downstream response writer.")
 	}
-	outcome, err := set.run(leaseCtx, route, keys, request, input.SessionID, input.Batch)
+	outcome, err := set.run(leaseCtx, route, keys, request, input.Metadata, input.Batch)
 	if err != nil {
 		var typed *Failure
 		if errors.As(err, &typed) {
@@ -219,37 +221,41 @@ func (s *routerSet) callBuffered(ctx context.Context, keys keySnapshot, name, op
 		if err != nil {
 			return nil, failure(http.StatusInternalServerError, "router_error", "Could not prepare the Jev request.")
 		}
-		if client.spec.TimeoutMS != nil {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, time.Duration(*client.spec.TimeoutMS)*time.Millisecond)
-			defer cancel()
-		}
-		raw, err := s.jev.Judge(ctx, keys[client.spec.KeyEnv], target.spec.ModelID, wire, func() func(int, int) {
-			attempt := batch.Dispatch(name, target.spec.ModelID, purpose, tier)
-			return func(status, tokens int) {
-				attempt.Status, attempt.Outcome = status, "provider_error"
-				if status == 0 {
-					attempt.Outcome = "transport_error"
+		var answer json.RawMessage
+		rejected := withRetries(ctx, client, func(ctx context.Context, retried bool) *Failure {
+			var last *usage.Attempt
+			raw, err := s.jev.Judge(ctx, keys[client.spec.KeyEnv], target.spec.ModelID, wire, func() func(int, *int, string) {
+				last = batch.Dispatch(name, target.spec.ModelID, purpose, tier)
+				return func(status int, tokens *int, outcome string) {
+					last.Status, last.Outcome = status, outcome
+					if tokens != nil {
+						prompt, completion := int64(*tokens), int64(0)
+						last.Tokens = usage.Tokens{Prompt: &prompt, Completion: &completion}
+						last.Usage = "final"
+					}
 				}
-				if tokens >= 0 {
-					prompt, completion := int64(tokens), int64(0)
-					attempt.Tokens = usage.Tokens{Prompt: &prompt, Completion: &completion}
-					attempt.Outcome, attempt.Usage = "success", "final"
+			})
+			if err != nil {
+				var upstream *jev.UpstreamError
+				if errors.As(err, &upstream) {
+					if rejected := classify(client.spec.Format, upstream.Status, nil, upstream.RetryAfter); rejected != nil {
+						return rejected
+					}
+					return upstreamFailure()
 				}
+				result := upstreamFailure()
+				result.retry = last != nil && last.Outcome == "transport_error"
+				return result
 			}
+			answer, err = switchyard.DecodeResponse(switchyard.FormatOpenAIChat, raw)
+			if err != nil {
+				last.Outcome = "protocol_error"
+				return upstreamFailure()
+			}
+			last.RetryRecovered = retried
+			return nil
 		})
-		if err != nil {
-			var upstream *jev.UpstreamError
-			if errors.As(err, &upstream) {
-				return nil, classify(upstream.Status, nil, upstream.RetryAfter)
-			}
-			return nil, upstreamFailure()
-		}
-		answer, err := switchyard.DecodeResponse(switchyard.FormatOpenAIChat, raw)
-		if err != nil {
-			return nil, upstreamFailure()
-		}
-		return answer, nil
+		return answer, rejected
 	}
 	body, err := wireRequest(client, target, request, purpose, false, operation)
 	if err != nil {
@@ -276,7 +282,7 @@ func (s *routerSet) callBuffered(ctx context.Context, keys keySnapshot, name, op
 			return result
 		}
 		attempt.Observe(client.spec.Format, raw, true)
-		if result := classify(resp.StatusCode, raw, resp.Header.Get("Retry-After")); result != nil {
+		if result := classify(client.spec.Format, resp.StatusCode, raw, resp.Header.Get("Retry-After")); result != nil {
 			return redact(result, key)
 		}
 		if operation != "completion" {
@@ -300,17 +306,16 @@ func (s *routerSet) callBuffered(ctx context.Context, keys keySnapshot, name, op
 	return answer, rejected
 }
 
-func (s *routerSet) run(ctx context.Context, route *route, keys keySnapshot, request json.RawMessage, session string, batch *usage.Batch) (switchyard.Outcome, error) {
+func (s *routerSet) run(ctx context.Context, route *route, keys keySnapshot, request json.RawMessage, metadata switchyard.RequestMetadata, batch *usage.Batch) (switchyard.Outcome, error) {
 	var admission sync.Mutex
 	var active sync.WaitGroup
 	type interval struct{ start, end time.Time }
 	var callbacks []interval
-	calls, failed := 0, 0
 	open := true
 	start := time.Now()
 	outcome, err := route.router.Route(ctx, switchyard.Input{
 		Request: request, Models: route.models, SubagentModels: map[string][]string{},
-		Metadata: &switchyard.RequestMetadata{SessionID: session},
+		Metadata: &metadata,
 	}, func(callback context.Context, work switchyard.Work) (switchyard.Reply, error) {
 		admission.Lock()
 		if !open {
@@ -318,16 +323,11 @@ func (s *routerSet) run(ctx context.Context, route *route, keys keySnapshot, req
 			return switchyard.Reply{}, context.Canceled
 		}
 		active.Add(1)
-		calls++
 		callbackStart := time.Now()
 		admission.Unlock()
-		succeeded := false
 		defer func() {
 			admission.Lock()
 			callbacks = append(callbacks, interval{callbackStart, time.Now()})
-			if !succeeded {
-				failed++
-			}
 			admission.Unlock()
 			active.Done()
 		}()
@@ -337,7 +337,6 @@ func (s *routerSet) run(ctx context.Context, route *route, keys keySnapshot, req
 		for _, name := range work.Models {
 			answer, rejected := s.callBuffered(callback, keys, name, "completion", "judge", "", batch, work.Request)
 			if rejected == nil {
-				succeeded = true
 				return switchyard.Reply{Response: answer, ServedModel: name}, nil
 			}
 			if !rejected.fallback || callback.Err() != nil {
@@ -367,7 +366,12 @@ func (s *routerSet) run(ctx context.Context, route *route, keys keySnapshot, req
 		}
 		batch.Routed = true
 		batch.RoutingTime = overhead
-		batch.FailOpen = err == nil && calls > 0 && calls == failed
+		var metadata struct {
+			Evidence struct {
+				Source string `json:"source"`
+			} `json:"evidence"`
+		}
+		batch.FailOpen = err == nil && json.Unmarshal(outcome.Metadata, &metadata) == nil && metadata.Evidence.Source == "fail_open"
 	}
 	return outcome, err
 }

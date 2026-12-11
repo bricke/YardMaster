@@ -18,6 +18,9 @@ func TestResponsesContinuationAndAuxiliaryBoundary(t *testing.T) {
 	var dispatches atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dispatches.Add(1)
+		if r.URL.Query().Get("api-version") != "2025-01-01" {
+			t.Error("missing provider version")
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["model"] != "real" {
 			t.Error("auxiliary provider received the wrong request or model")
@@ -38,8 +41,8 @@ func TestResponsesContinuationAndAuxiliaryBoundary(t *testing.T) {
 	r := openFixtureRegistry(t)
 	if err := r.Apply(t.Context(), &deploy.Deployment{
 		Clients: []deploy.Client{
-			{Name: "responses", Format: switchyard.FormatOpenAIResponses, BaseURL: provider.URL + "/v1", Auth: deploy.AuthNone},
-			{Name: "messages", Format: switchyard.FormatAnthropicMessages, BaseURL: provider.URL, Auth: deploy.AuthNone},
+			{Name: "responses", Format: switchyard.FormatOpenAIResponses, BaseURL: provider.URL + "/v1/responses/?api-version=2025-01-01", Auth: deploy.AuthNone},
+			{Name: "messages", Format: switchyard.FormatAnthropicMessages, BaseURL: provider.URL + "/v1/messages?api-version=2025-01-01", Auth: deploy.AuthNone},
 		},
 		Targets: []deploy.Target{
 			{Name: "responses", Client: "responses", ModelID: "real"}, {Name: "messages", Client: "messages", ModelID: "real"},

@@ -54,11 +54,14 @@ type Totals struct {
 	LastAt           int64    `json:"last_at,omitempty"`
 }
 
+const mixedCurrencies = `COALESCE(MAX(mixed_currency), 0) OR COUNT(DISTINCT NULLIF(currency, '')) > 1`
+
 const totalsColumns = `COUNT(*), COALESCE(SUM(status >= 400), 0),
 	COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_tokens), 0),
 	COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(routing_tokens), 0),
-	CASE WHEN COUNT(DISTINCT NULLIF(currency, '')) > 1 THEN NULL ELSE SUM(cost) END,
-	COALESCE(MAX(currency), ''), COALESCE(MAX(cost_unknown), 0), COALESCE(MAX(created_at), 0)`
+	CASE WHEN ` + mixedCurrencies + ` THEN NULL ELSE SUM(cost) END,
+    CASE WHEN ` + mixedCurrencies + ` THEN '' ELSE COALESCE(MAX(currency), '') END,
+    COALESCE(MAX(cost_unknown), 0) OR (` + mixedCurrencies + `), COALESCE(MAX(created_at), 0)`
 
 func scanTotals(row interface{ Scan(...any) error }, key *string) (Totals, error) {
 	var t Totals
@@ -268,7 +271,7 @@ func (q *Ledger) Recent(ctx context.Context, f Filter, errorsOnly bool, limit in
 	rows, err := q.db.QueryContext(ctx,
 		`SELECT request_id, created_at, user_name, token_name, route, COALESCE(model, ''), COALESCE(tier, ''), prompt_tokens,
 		   completion_tokens, latency_ms, status, error,
-		   cost, currency, cost_unknown
+		   cost, currency, cost_unknown OR mixed_currency
 		 FROM usage_requests`+where+` ORDER BY created_at DESC, id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err

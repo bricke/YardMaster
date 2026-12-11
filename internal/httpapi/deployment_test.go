@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"yardmaster/internal/audit"
 	"yardmaster/internal/deploy"
 	"yardmaster/internal/routing"
 	"yardmaster/internal/settings"
@@ -160,14 +161,55 @@ func TestAdminKeyRotationAndApplyDuringBackoff(t *testing.T) {
 		t.Fatal("in-flight request did not finish")
 	}
 
-	reloaded, err := routing.OpenRegistry(server.Settings.ConfigDir(), server.Keys, server.Settings.TypeSafeURL)
-	if err != nil {
+	entries, err := server.Audit.Query(t.Context(), "admin", audit.ConfigApplied, 0, 10)
+	if err != nil || len(entries) != 2 || entries[0].Detail != "provider first" {
+		t.Fatal("audit did not identify the changed provider")
+	}
+	if err := server.Keys.Delete("SHARED_API_KEY"); err != nil {
 		t.Fatal(err)
+	}
+	if err := server.Keys.Delete("OTHER_API_KEY"); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := routing.OpenRegistry(server.Settings.ConfigDir(), server.Keys, server.Settings.TypeSafeURL)
+	if err == nil {
+		t.Fatal("startup accepted missing key")
 	}
 	defer reloaded.Close()
 	deps := server.Deps
 	deps.Router = reloaded
-	if ask(New(deps).Handler(), "first") != 200 || replacementCalls.Load() != 2 {
-		t.Fatal("restart did not use the destination and key from the renamed JSON")
+	handler = New(deps).Handler()
+	if ask(handler, "first") != 503 {
+		t.Fatal("expected unconfigured router")
+	}
+	data, err := json.Marshal(map[string]any{"model": model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := do(handler, "POST", "/api/admin/deployment/preview", string(data), cookie)
+	var result struct{ Changed bool }
+	if preview.Code != 200 || json.Unmarshal(preview.Body.Bytes(), &result) != nil || !result.Changed {
+		t.Fatal("inactive deployment cannot be applied")
+	}
+	partial := do(handler, "PUT", "/api/admin/keys/SHARED_API_KEY", fmt.Sprintf(`{"value":%q}`, rotated), cookie)
+	var saved struct{ Warning string }
+	if partial.Code != 200 || json.Unmarshal(partial.Body.Bytes(), &saved) != nil || saved.Warning == "" || ask(handler, "first") != 503 {
+		t.Fatal("missing saved-key warning during partial recovery")
+	}
+	setKey("OTHER_API_KEY", replacement)
+	if ask(handler, "first") != 200 || replacementCalls.Load() != 2 {
+		t.Fatal("restoring key did not reactivate the saved deployment")
+	}
+	catalog := do(handler, "GET", "/v1/models", "", "", "Authorization", "Bearer "+token)
+	var list struct {
+		Models []json.RawMessage
+		Data   []struct {
+			ID      string
+			Created *int64
+			OwnedBy string `json:"owned_by"`
+		}
+	}
+	if catalog.Code != 200 || json.Unmarshal(catalog.Body.Bytes(), &list) != nil || list.Models == nil || len(list.Models) != 0 || len(list.Data) != 2 || list.Data[0].ID != "first" || list.Data[0].Created == nil || list.Data[0].OwnedBy == "" {
+		t.Fatal("model list failed Codex or OpenAI schema checks")
 	}
 }

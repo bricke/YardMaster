@@ -151,6 +151,10 @@ func TestRelabelUserMovesAllTheirUsage(t *testing.T) {
 	if m, _ := l.Monthly(ctx, "bob"); len(m) != 1 || m[0].Requests != 1 {
 		t.Errorf("monthly totals under the name: %+v, want only the new bob's request", m)
 	}
+	var archived int
+	if err := l.db.QueryRow(`SELECT COUNT(*) FROM usage_monthly_costs WHERE dimension='user' AND label='bob (deleted)'`).Scan(&archived); err != nil || archived != 1 {
+		t.Error("archived currency row was not relabelled", err)
+	}
 	// The history stays readable under the label, and nobody else's moves.
 	var total int64
 	m, _ := l.Monthly(ctx, "bob (deleted)")
@@ -183,7 +187,8 @@ func TestUpgradeVersionOneAndWriteAttempts(t *testing.T) {
 		CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
 		INSERT INTO schema_migrations VALUES (1);
 		INSERT INTO settings VALUES ('keep.me', 'true');
-		INSERT INTO usage_events (request_id, created_at) VALUES ('old', 1);`); err != nil {
+		INSERT INTO usage_monthly (month,user_name,requests) VALUES ('2026-01','fixture',31);
+ INSERT INTO usage_events (request_id, created_at) VALUES ('old', 1);`); err != nil {
 		t.Fatal(err)
 	}
 	if err := old.Close(); err != nil {
@@ -209,6 +214,9 @@ func TestUpgradeVersionOneAndWriteAttempts(t *testing.T) {
 	}
 	if err := db.QueryRow(`SELECT COUNT(*) FROM usage_requests`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("request count %d, error %v", count, err)
+	}
+	if err := db.QueryRow(`SELECT requests FROM usage_monthly WHERE month='2026-01' AND user_name='fixture'`).Scan(&count); err != nil || count != 31 {
+		t.Fatal("lost monthly history", err)
 	}
 	var retained bool
 	if ok, err := db.GetSetting(t.Context(), "keep.me", &retained); err != nil || !ok || !retained {
@@ -250,7 +258,7 @@ func TestCostCompletenessAndAttemptRetention(t *testing.T) {
 			t.Fatal("zero dispatches should carry a complete zero cost")
 		}
 	}
-	if len(costs) != 3 || costs["unpriced"].valid || !costs["unpriced"].incomplete || costs["mixed"].valid || costs["mixed"].incomplete {
+	if len(costs) != 3 || costs["unpriced"].valid || !costs["unpriced"].incomplete || costs["mixed"].valid || !costs["mixed"].incomplete {
 		t.Fatalf("incorrect cost availability: %+v", costs)
 	}
 	summary, err := l.Summarize(ctx, Filter{Days: 7})
@@ -270,6 +278,40 @@ func TestCostCompletenessAndAttemptRetention(t *testing.T) {
 		var got int
 		if err := l.db.QueryRow(query).Scan(&got); err != nil || got != want {
 			t.Errorf("%s returned %d, want %d (%v)", query, got, want, err)
+		}
+	}
+}
+
+func TestMixedCurrencyGroup(t *testing.T) {
+	l, prices, ctx := setup(t)
+	for _, c := range []string{"USD", "EUR"} {
+		if err := prices.Set(ctx, Price{Target: c, Currency: c, Input: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	answer := Attempt{Seq: 2, Purpose: "answer", Target: "USD", Served: true, Usage: "final", Tokens: Tokens{Prompt: intPointer(10), Completion: intPointer(1)}}
+	judge := answer
+	judge.Seq, judge.Purpose, judge.Target, judge.Served = 1, "judge", "EUR", false
+	event := GatewayEvent{RequestID: "mixed", At: time.Now(), UserName: "alice", TokenID: 1, Route: "r"}
+	l.AddGateway(event, judge, answer)
+	event.RequestID = "single"
+	l.AddGateway(event, answer)
+	drain(l)
+	byUser, err := l.ByUser(ctx, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byToken, err := l.ByToken(ctx, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := l.Summarize(ctx, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range [][]Totals{byUser, byToken, s.ByRoute} {
+		if len(group) != 1 || group[0].Cost != nil || !group[0].CostIncomplete || group[0].Currency != "" {
+			t.Error("mixed currencies appeared comparable")
 		}
 	}
 }

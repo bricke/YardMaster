@@ -43,9 +43,7 @@ func (s *Sampler) Observe(status int, duration time.Duration, batch *usage.Batch
 			s.active.ClassifierFailOpen++
 		}
 	}
-	if s.recordAttempts(attempts) && status < 400 {
-		s.active.RetryRecovered++
-	}
+	s.recordAttempts(attempts)
 }
 
 func (s *Sampler) ObserveAttempts(attempts []usage.Attempt) {
@@ -57,20 +55,21 @@ func (s *Sampler) ObserveAttempts(attempts []usage.Attempt) {
 	s.recordAttempts(attempts)
 }
 
-func (s *Sampler) recordAttempts(attempts []usage.Attempt) bool {
+func (s *Sampler) recordAttempts(attempts []usage.Attempt) {
 	add := func(total *float64, value *int64) {
 		if value != nil {
 			*total += float64(*value)
 		}
 	}
-	failed := false
 	for _, attempt := range attempts {
 		target := s.targets[attempt.Target]
 		target.Attempts++
 		if attempt.Outcome != "success" && attempt.Outcome != "incomplete" {
 			target.Failures++
 			s.active.UpstreamFailures++
-			failed = true
+		}
+		if attempt.RetryRecovered {
+			s.active.RetryRecovered++
 		}
 		if attempt.Served {
 			target.Served++
@@ -80,7 +79,6 @@ func (s *Sampler) recordAttempts(attempts []usage.Attempt) bool {
 		add(&s.active.CompletionTokens, attempt.Tokens.Completion)
 		s.targets[attempt.Target] = target
 	}
-	return failed
 }
 
 func (s *Sampler) Targets() map[string]Target {

@@ -151,7 +151,7 @@ type jevResponse struct {
 		} `json:"rule"`
 	} `json:"answers"`
 	Usage struct {
-		InputTokens int `json:"input_tokens"`
+		InputTokens *int `json:"input_tokens"`
 	} `json:"usage"`
 }
 
@@ -229,7 +229,7 @@ type invalidJudge string
 func (e invalidJudge) Error() string { return string(e) }
 
 // Judge evaluates a buffered Chat-format classifier request in process.
-func (a *Adapter) Judge(ctx context.Context, key, model string, body []byte, dispatch func() func(status, inputTokens int)) (json.RawMessage, error) {
+func (a *Adapter) Judge(ctx context.Context, key, model string, body []byte, dispatch func() func(status int, tokens *int, outcome string)) (json.RawMessage, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, invalidJudge("Jev requires an API key")
 	}
@@ -245,7 +245,7 @@ func (a *Adapter) Judge(ctx context.Context, key, model string, body []byte, dis
 	return json.Marshal(completion(modelOr(model), content, tokens))
 }
 
-func (a *Adapter) judge(ctx context.Context, key string, req *chatRequest, dispatch func() func(status, inputTokens int)) (string, int, error) {
+func (a *Adapter) judge(ctx context.Context, key string, req *chatRequest, dispatch func() func(status int, tokens *int, outcome string)) (string, *int, error) {
 	var system strings.Builder
 	for _, m := range req.Messages {
 		if m.Role == "system" || m.Role == "developer" {
@@ -254,17 +254,16 @@ func (a *Adapter) judge(ctx context.Context, key string, req *chatRequest, dispa
 		}
 	}
 	if !isCapabilityJudge(req, system.String()) {
-		return "", 0, invalidJudge("Jev can only judge a classifier route in capability mode")
+		return "", nil, invalidJudge("Jev can only judge a classifier route in capability mode")
 	}
 	rules := card(system.String())
 
-	var out *jevResponse
 	for limit := maxMessageChars; ; limit /= 2 {
 		st, ok := state(req.Messages, limit)
 		if !ok {
-			return "", 0, invalidJudge("the judge request has no user message to judge")
+			return "", nil, invalidJudge("the judge request has no user message to judge")
 		}
-		var observe func(status, inputTokens int)
+		var observe func(status int, tokens *int, outcome string)
 		if dispatch != nil {
 			observe = dispatch()
 		}
@@ -273,28 +272,34 @@ func (a *Adapter) judge(ctx context.Context, key string, req *chatRequest, dispa
 		if err != nil {
 			if errors.As(err, &ue) {
 				if observe != nil {
-					observe(ue.Status, -1)
+					observe(ue.Status, nil, "provider_error")
 				}
 				if limit == maxMessageChars && ue.Status == http.StatusBadRequest && strings.Contains(ue.body, "max_tokens_exceeded") {
 					continue
 				}
 			} else if observe != nil {
-				observe(0, -1)
+				var invalid invalidJudge
+				if errors.As(err, &invalid) {
+					observe(http.StatusOK, nil, "protocol_error")
+				} else {
+					observe(0, nil, "transport_error")
+				}
 			}
-			return "", 0, err
+			return "", nil, err
 		}
-		out = result
+		verdict, err := toVerdict(result, rules)
+		if err != nil {
+			if observe != nil {
+				observe(http.StatusOK, result.Usage.InputTokens, "protocol_error")
+			}
+			return "", nil, invalidJudge("Jev's answer was incomplete")
+		}
 		if observe != nil {
-			observe(http.StatusOK, out.Usage.InputTokens)
+			observe(http.StatusOK, result.Usage.InputTokens, "success")
 		}
-		break
+		content, _ := json.Marshal(verdict)
+		return string(content), result.Usage.InputTokens, nil
 	}
-	verdict, err := toVerdict(out, rules)
-	if err != nil {
-		return "", 0, errors.New("Jev's answer was incomplete")
-	}
-	content, _ := json.Marshal(verdict)
-	return string(content), out.Usage.InputTokens, nil
 }
 
 func modelOr(m string) string {
@@ -361,19 +366,22 @@ func (a *Adapter) ask(ctx context.Context, key string, jr jevRequest) (*jevRespo
 	}
 	var out jevResponse
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("decoding Jev's answer: %w", err)
+		return nil, invalidJudge("invalid JSON in Jev response")
 	}
 	return &out, nil
 }
 
-func completion(model, content string, inputTokens int) map[string]any {
-	return map[string]any{
+func completion(model, content string, inputTokens *int) map[string]any {
+	result := map[string]any{
 		"id": "chatcmpl-jev-" + randomID(), "object": "chat.completion", "created": time.Now().Unix(), "model": model,
 		"choices": []any{map[string]any{
 			"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content},
 		}},
-		"usage": map[string]int{"prompt_tokens": inputTokens, "completion_tokens": 0, "total_tokens": inputTokens},
 	}
+	if inputTokens != nil {
+		result["usage"] = map[string]int{"prompt_tokens": *inputTokens, "completion_tokens": 0, "total_tokens": *inputTokens}
+	}
+	return result
 }
 
 func randomID() string {

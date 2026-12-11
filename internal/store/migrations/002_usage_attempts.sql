@@ -1,6 +1,5 @@
 -- Replace routing-log usage with request and provider-attempt accounting.
 DROP TABLE usage_events;
-DROP TABLE usage_monthly;
 
 -- One row per request. Metadata only: never prompts or responses.
 -- user_name and token_name are snapshots, so rows stay attributable after deletions.
@@ -31,6 +30,7 @@ CREATE TABLE usage_requests (
     -- has no price, and then the cost is shown as unknown, never as a partial amount.
     cost                  REAL,
     cost_unknown          INTEGER NOT NULL DEFAULT 0,
+    mixed_currency        INTEGER NOT NULL DEFAULT 0,
     currency              TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX usage_requests_created ON usage_requests(created_at);
@@ -86,17 +86,4 @@ CREATE TABLE usage_monthly_targets (
     prompt_tokens     INTEGER,
     completion_tokens INTEGER,
     PRIMARY KEY (month, target)
-);
-
--- Monthly per-user totals, kept after per-request rows expire.
-CREATE TABLE usage_monthly (
-    month             TEXT    NOT NULL,
-    user_name         TEXT    NOT NULL,
-    requests          INTEGER NOT NULL DEFAULT 0,
-    errors            INTEGER NOT NULL DEFAULT 0,
-    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
-    cached_tokens     INTEGER NOT NULL DEFAULT 0,
-    completion_tokens INTEGER NOT NULL DEFAULT 0,
-    cost              REAL,
-    PRIMARY KEY (month, user_name)
 );

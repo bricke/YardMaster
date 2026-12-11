@@ -137,14 +137,14 @@ func (l *Ledger) write(ctx context.Context, e GatewayEvent, attempts []Attempt) 
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO usage_requests (request_id, created_at, user_id, user_name, token_id, token_name,
 			route, status, latency_ms, error, target, model, tier, prompt_tokens, cached_tokens,
-			cache_creation_tokens, completion_tokens, reasoning_tokens, routing_tokens, cost, cost_unknown, currency)
+			cache_creation_tokens, completion_tokens, reasoning_tokens, routing_tokens, cost, cost_unknown, mixed_currency, currency)
 		VALUES (?, ?, NULLIF(?, 0), ?, NULLIF(?, 0), ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''),
-			NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(request_id) DO NOTHING`,
 		e.RequestID, e.At.Unix(), e.UserID, e.UserName, e.TokenID, e.TokenName, e.Route, e.Status,
 		e.LatencyMS, e.Error, served.Target, served.Model, served.Tier, served.Tokens.Prompt, served.Tokens.Cached,
 		served.Tokens.CacheCreation, served.Tokens.Completion, served.Tokens.Reasoning, routingTokens,
-		comparableCost, incomplete, currency)
+		comparableCost, incomplete, len(costs) > 1, currency)
 	if err != nil {
 		return err
 	}
@@ -207,6 +207,9 @@ func (l *Ledger) relabel(ctx context.Context, name, label string) error {
 			return err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE usage_monthly_costs SET label = ? WHERE dimension = 'user' AND label = ?`, label, name); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -224,7 +227,7 @@ func (l *Ledger) Prune(ctx context.Context, days int) error {
 		 SELECT strftime('%Y-%m', created_at, 'unixepoch'), user_name, COUNT(*),
 		        SUM(status >= 400), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_tokens), 0),
 		        COALESCE(SUM(completion_tokens), 0),
-		        CASE WHEN MAX(cost_unknown) = 1 THEN NULL ELSE SUM(cost) END
+		        CASE WHEN MAX(cost_unknown OR mixed_currency) = 1 OR COUNT(DISTINCT NULLIF(currency, '')) > 1 THEN NULL ELSE SUM(cost) END
 		 FROM usage_requests WHERE created_at < ? GROUP BY 1, 2
 		 ON CONFLICT(month, user_name) DO UPDATE SET
 		   requests = requests + excluded.requests, errors = errors + excluded.errors,
@@ -247,9 +250,9 @@ func (l *Ledger) Prune(ctx context.Context, days int) error {
 		   completion_tokens = COALESCE(completion_tokens + excluded.completion_tokens, completion_tokens, excluded.completion_tokens)`, cutoff); err != nil {
 		return err
 	}
-	for _, dimension := range []struct{ label, currency, cost, missing, join string }{
-		{"r.user_name", "COALESCE(c.currency, '')", "c.cost", "r.cost_unknown", "LEFT JOIN usage_request_costs c USING (request_id)"},
-		{"c.target", "c.currency", "c.cost", "c.cost_state != 'complete'", "JOIN usage_attempts c USING (request_id)"},
+	for _, dimension := range []struct{ name, label, currency, cost, missing, join string }{
+		{"user", "r.user_name", "COALESCE(c.currency, '')", "c.cost", "r.cost_unknown", "LEFT JOIN usage_request_costs c USING (request_id)"},
+		{"target", "c.target", "c.currency", "c.cost", "c.cost_state != 'complete'", "JOIN usage_attempts c USING (request_id)"},
 	} {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO usage_monthly_costs
@@ -258,7 +261,7 @@ func (l *Ledger) Prune(ctx context.Context, days int) error {
 			FROM usage_requests r `+dimension.join+` WHERE r.created_at < ? GROUP BY 1, 2, 3, 4
 			ON CONFLICT(month, dimension, label, currency) DO UPDATE SET
 			   cost = COALESCE(cost + excluded.cost, cost, excluded.cost),
-			   incomplete = incomplete OR excluded.incomplete`, dimension.label, cutoff)
+			   incomplete = incomplete OR excluded.incomplete`, dimension.name, cutoff)
 		if err != nil {
 			return err
 		}

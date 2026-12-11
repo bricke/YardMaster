@@ -62,6 +62,7 @@ type Server struct {
 	static     fs.FS
 	instanceID string
 
+	applyMu   sync.Mutex // orders publication, draft updates, and audit entries
 	setupMu   sync.Mutex
 	setupCode string // first-run code printed to the log; "" once used
 

@@ -145,20 +145,24 @@ func TestClassifyProviderFailure(t *testing.T) {
 		{401, "", false, false, false},
 		{500, "", true, true, false},
 		{500, `{"error":{"message":"invalid image"}}`, false, true, false},
+		{400, `{"error":{"type":"invalid_request_error","message":"prompt is too long: 100000 tokens"}}`, false, true, false},
 		{400, `{"error":{"code":"context_length_exceeded"}}`, false, true, false},
 		{400, `{"error":{"code":"content_policy_violation"}}`, false, true, false},
 		{400, `{"error":{"message":"unknown field chat_template_kwargs"}}`, false, false, true},
 		{200, `{"error":{"type":"overloaded_error"}}`, false, true, false},
 	} {
-		got := classify(tc.status, []byte(tc.body), "7")
+		got := classify(switchyard.FormatAnthropicMessages, tc.status, []byte(tc.body), "7")
 		if got == nil || got.retry != tc.retry || got.fallback != tc.fallback || got.rewrite != tc.rewrite || got.RetryAfter != "7" {
 			t.Errorf("classification mismatch for %d %s", tc.status, tc.body)
+		}
+		if strings.Contains(tc.body, "context_length_exceeded") && got.Code != "context_length_exceeded" {
+			t.Error("lost context overflow code")
 		}
 		if got != nil && got.policy && got.allowsFallback(true) {
 			t.Error("policy denial allowed a fallback request")
 		}
 	}
-	if classify(200, []byte(`{"choices":[]}`), "") != nil {
+	if classify(switchyard.FormatOpenAIChat, 200, []byte(`{"choices":[]}`), "") != nil {
 		t.Fatal("successful body was rejected")
 	}
 }
@@ -226,14 +230,14 @@ func TestCandidateRewriteRetryAndDeadline(t *testing.T) {
 					if mode == "ordinary retry" {
 						body["fixture_retry"] = true
 					}
-					return classify(resp.StatusCode, raw, resp.Header.Get("Retry-After"))
+					return classify(c.spec.Format, resp.StatusCode, raw, resp.Header.Get("Retry-After"))
 				})
 			attempts := batch.Freeze(false)
 			if mode == "deadline during retry after" {
 				if rejected == nil || len(attempts) != 1 || attempts[0].Status != 429 || time.Since(start) < 100*time.Millisecond {
 					t.Fatal("deadline bypassed the backoff or allowed another dispatch")
 				}
-			} else if rejected != nil || len(attempts) != 2 || attempts[1].Status != 200 {
+			} else if rejected != nil || len(attempts) != 2 || attempts[1].Status != 200 || attempts[1].RetryRecovered != (mode == "ordinary retry") {
 				t.Fatalf("expected successful retry after first rejection, got %d attempts", len(attempts))
 			}
 		})

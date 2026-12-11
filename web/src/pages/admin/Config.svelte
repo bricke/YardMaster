@@ -148,12 +148,12 @@
     try {
       await saveDraft()
       const name = keyFor
-      await api.put(`/api/admin/keys/${encodeURIComponent(name)}`, { value: keyValue })
+      const result = await api.put(`/api/admin/keys/${encodeURIComponent(name)}`, { value: keyValue })
       keyValue = ''
       await loadKeys()
       // Close the dialog and confirm next to the provider, where the status chip updates.
       keyFor = null
-      keyNotice = { name, text: 'Key saved.' }
+      keyNotice = { name, text: result.warning || 'Key saved.' }
       setTimeout(() => keyNotice?.name === name && (keyNotice = null), 6000)
     } catch (err) {
       keyError = err

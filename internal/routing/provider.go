@@ -177,7 +177,7 @@ func readProviderBody(resp *http.Response) ([]byte, error) {
 	return body, err
 }
 
-func classify(status int, body []byte, retryAfter string) *Failure {
+func classify(format string, status int, body []byte, retryAfter string) *Failure {
 	var envelope struct {
 		Error struct {
 			Type    string `json:"type"`
@@ -194,7 +194,7 @@ func classify(status int, body []byte, retryAfter string) *Failure {
 	err := upstreamFailure()
 	err.policy = envelope.Error.Code == "content_policy_violation"
 	switch {
-	case strings.Contains(kind, "context_length") || strings.Contains(kind, "context_overflow"):
+	case strings.Contains(kind, "context_length") || strings.Contains(kind, "context_overflow") || (status == 400 && contextOverflow(format, kind, envelope.Error.Message)):
 		err.fallback = true
 	case status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500:
 		err.retry = !attachmentRejected(status, envelope.Error.Message, body, err.policy)
@@ -205,7 +205,10 @@ func classify(status int, body []byte, retryAfter string) *Failure {
 	}
 	if status >= 400 && status < 500 {
 		err.Status = status
-		err.Code = "invalid_request_error"
+		err.Code = envelope.Error.Code
+		if err.Code == "" {
+			err.Code = "invalid_request_error"
+		}
 		err.Message = http.StatusText(status)
 		if envelope.Error.Message != "" {
 			err.Message = envelope.Error.Message
@@ -226,6 +229,25 @@ func classify(status int, body []byte, retryAfter string) *Failure {
 	}
 	err.RetryAfter = retryAfter
 	return err
+}
+
+func contextOverflow(format, kind, message string) bool {
+	if strings.Contains(kind, "exceed_context_size_error") {
+		return true
+	}
+	phrases := []string{"maximum context length", "context length exceeded", "context window", "context length is only",
+		"please reduce the length of the input", "exceeds the maximum allowed input length", "exceeds the maximum allowed length",
+		"exceeds the available context size", "is longer than the model's context length", "larger than the max context size"}
+	if format == switchyard.FormatAnthropicMessages {
+		phrases = []string{"prompt is too long", "maximum number of tokens", "context window", "context length"}
+	}
+	message = strings.ToLower(message)
+	for _, phrase := range phrases {
+		if strings.Contains(message, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func attachmentRejected(status int, message string, body []byte, policy bool) bool {
@@ -266,6 +288,48 @@ func executeCandidate(
 	ctx context.Context, client client, key, path string, body map[string]any,
 	dispatch func() *usage.Attempt, consume func(*http.Response, *usage.Attempt) *Failure,
 ) *Failure {
+	return withRetries(ctx, client, func(ctx context.Context, retried bool) *Failure {
+		for ctx.Err() == nil {
+			attempt := dispatch()
+			resp, err := send(ctx, client, key, path, body)
+			var rejected *Failure
+			if err != nil {
+				rejected = upstreamFailure()
+				rejected.retry = true
+				attempt.Outcome = "transport_error"
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					attempt.Outcome = "deadline"
+				} else if ctx.Err() != nil {
+					attempt.Outcome = "cancelled"
+				}
+			} else {
+				attempt.Status = resp.StatusCode
+				rejected = consume(resp, attempt)
+				if attempt.Outcome == "unknown" || attempt.Outcome == "" {
+					if rejected == nil {
+						attempt.Outcome = "success"
+					} else {
+						attempt.Outcome = "provider_error"
+					}
+				}
+			}
+			if rejected != nil && rejected.rewrite && client.spec.Format == switchyard.FormatOpenAIChat {
+				template, _ := body["chat_template_kwargs"].(map[string]any)
+				if len(template) == 1 && template["enable_thinking"] == false {
+					delete(body, "chat_template_kwargs")
+					continue
+				}
+			}
+			if rejected == nil {
+				attempt.RetryRecovered = retried
+			}
+			return rejected
+		}
+		return upstreamFailure()
+	})
+}
+
+func withRetries(ctx context.Context, client client, call func(context.Context, bool) *Failure) *Failure {
 	if client.spec.TimeoutMS != nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(*client.spec.TimeoutMS)*time.Millisecond)
@@ -279,36 +343,7 @@ func executeCandidate(
 		if ctx.Err() != nil {
 			return upstreamFailure()
 		}
-		attempt := dispatch()
-		resp, err := send(ctx, client, key, path, body)
-		var rejected *Failure
-		if err != nil {
-			rejected = upstreamFailure()
-			rejected.retry = true
-			attempt.Outcome = "transport_error"
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				attempt.Outcome = "deadline"
-			} else if ctx.Err() != nil {
-				attempt.Outcome = "cancelled"
-			}
-		} else {
-			attempt.Status = resp.StatusCode
-			rejected = consume(resp, attempt)
-			if attempt.Outcome == "unknown" || attempt.Outcome == "" {
-				if rejected == nil {
-					attempt.Outcome = "success"
-				} else {
-					attempt.Outcome = "provider_error"
-				}
-			}
-		}
-		if rejected != nil && rejected.rewrite && client.spec.Format == switchyard.FormatOpenAIChat {
-			template, _ := body["chat_template_kwargs"].(map[string]any)
-			if len(template) == 1 && template["enable_thinking"] == false {
-				delete(body, "chat_template_kwargs")
-				continue
-			}
-		}
+		rejected := call(ctx, retries > 0)
 		if rejected == nil || !rejected.retry || retries >= budget {
 			return rejected
 		}
@@ -325,6 +360,7 @@ func executeCandidate(
 
 func redact(result *Failure, key string) *Failure {
 	if result != nil && key != "" {
+		result.Code = strings.ReplaceAll(result.Code, key, "[redacted]")
 		result.Message = strings.ReplaceAll(result.Message, key, "[redacted]")
 	}
 	return result

@@ -11,17 +11,18 @@ type Tokens struct {
 }
 
 type Attempt struct {
-	Seq         int
-	Target      string
-	Model       string
-	Purpose     string
-	Tier        string
-	Status      int
-	Outcome     string
-	Disposition string
-	Served      bool
-	Tokens      Tokens
-	Usage       string
+	Seq            int
+	Target         string
+	Model          string
+	Purpose        string
+	Tier           string
+	Status         int
+	Outcome        string
+	Disposition    string
+	RetryRecovered bool
+	Served         bool
+	Tokens         Tokens
+	Usage          string
 }
 
 type Batch struct {

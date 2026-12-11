@@ -113,7 +113,7 @@ func (s *routerSet) callStream(ctx context.Context, keys keySnapshot, name, tier
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			data, _ := readProviderBody(resp)
 			attempt.Observe(client.spec.Format, data, false)
-			return redact(classify(resp.StatusCode, data, resp.Header.Get("Retry-After")), key)
+			return redact(classify(client.spec.Format, resp.StatusCode, data, resp.Header.Get("Retry-After")), key)
 		}
 		defer resp.Body.Close()
 		mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -190,7 +190,7 @@ func translateStream(ctx context.Context, source io.Reader, translator *switchya
 		}
 		if terminalEvent(data) == "error" {
 			attempt.Outcome = "provider_error"
-			if rejected := classify(200, data, ""); rejected != nil {
+			if rejected := classify(sourceFormat, 200, data, ""); rejected != nil {
 				rejected.fallback = rejected.fallback && !down.committed
 				rejected.retry = rejected.retry && !down.committed
 				return rejected

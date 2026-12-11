@@ -19,7 +19,7 @@ func TestSamplerIntervals(t *testing.T) {
 			Prompt: &prompt, Cached: &cached, Completion: &completion,
 		}},
 	})
-	s.Observe(502, 10*time.Millisecond, nil, nil)
+	s.Observe(502, 10*time.Millisecond, nil, []usage.Attempt{{Target: "judge", Outcome: "success", RetryRecovered: true}})
 	s.ObserveAttempts([]usage.Attempt{{Target: "judge", Outcome: "success"}})
 	s.sample(now)
 	want := Point{T: 100, Requests: 2, Errors: 1, LatencyMS: 20, RoutingOverheadMS: 8,
@@ -28,11 +28,11 @@ func TestSamplerIntervals(t *testing.T) {
 		t.Fatalf("incorrect first interval: %+v", got)
 	}
 	targets := s.Targets()
-	if targets["model"] != (Target{Attempts: 2, Failures: 1, Served: 1}) || targets["judge"] != (Target{Attempts: 1}) {
+	if targets["model"] != (Target{Attempts: 2, Failures: 1, Served: 1}) || targets["judge"] != (Target{Attempts: 2}) {
 		t.Fatalf("incorrect target counters: %+v", targets)
 	}
 	delete(targets, "judge")
-	if s.Targets()["judge"].Attempts != 1 {
+	if s.Targets()["judge"].Attempts != 2 {
 		t.Fatal("caller could modify target counters")
 	}
 	for i := range keep {

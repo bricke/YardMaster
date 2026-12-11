@@ -39,14 +39,16 @@ func newGateway(t *testing.T, router testRouter) *Gateway {
 
 func TestGatewayScopesSessionToCaller(t *testing.T) {
 	g := newGateway(t, func(input routing.Invocation) (json.RawMessage, *routing.Failure) {
-		if input.SessionID != "alice:s-42" || input.Path != "/v1/messages" {
-			t.Errorf("unexpected invocation metadata: %q %q", input.SessionID, input.Path)
+		if input.Metadata.SessionID != "alice:s-42" || input.Path != "/v1/messages" || input.Metadata.AgentID != "worker-1" || !input.Metadata.IsDelegatedWork || input.Metadata.SessionFinal == nil || *input.Metadata.SessionFinal {
+			t.Errorf("unexpected invocation metadata: %q %q", input.Metadata.SessionID, input.Path)
 		}
 		return json.RawMessage(`{"ok":true}`), nil
 	})
 	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"smart"}`))
 	req.Header.Set("X-Api-Key", "ym_good")
 	req.Header.Set("X-Claude-Code-Session-Id", "s-42")
+	req.Header.Set("X-Claude-Code-Agent-Id", "worker-1")
+	req.Header.Set("X-Dynamo-Session-Final", "false")
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, req)
 	if rec.Code != 200 {
@@ -157,4 +159,21 @@ type zeros struct{}
 func (zeros) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
+}
+
+func TestProviderErrorCodeAndType(t *testing.T) {
+	for _, tc := range []struct {
+		path       string
+		status     int
+		code, kind string
+	}{
+		{"/v1/chat/completions", 400, "context_length_exceeded", "invalid_request_error"},
+		{"/v1/messages", 429, "limit", "rate_limit_error"},
+	} {
+		var result struct{ Error struct{ Code, Type string } }
+		err := json.Unmarshal(errorBody(tc.path, tc.status, tc.code, "detail"), &result)
+		if err != nil || result.Error.Type != tc.kind || tc.path != "/v1/messages" && result.Error.Code != tc.code {
+			t.Fatal("incorrect client error envelope")
+		}
+	}
 }

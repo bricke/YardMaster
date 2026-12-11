@@ -239,11 +239,11 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, u *auth.U
 		writeError(w, http.StatusBadRequest, "deployment is required")
 		return
 	}
-	persisted, _, _ := s.Router.Deployment()
+	persisted, _, ready := s.Router.Deployment()
 	current, _ := json.MarshalIndent(persisted, "", "  ")
 	next, _ := json.MarshalIndent(candidate.Model, "", "  ")
 	diff := deploy.Diff(string(current), string(next))
-	preview := map[string]any{"diff": diff, "deployment": candidate.Model, "changed": deploy.Changed(diff)}
+	preview := map[string]any{"diff": diff, "deployment": candidate.Model, "changed": !ready || deploy.Changed(diff)}
 	if err := s.Router.Preview(candidate.Model); err != nil {
 		preview["errors"] = err.Error()
 	}
@@ -259,6 +259,9 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, u *auth.Use
 		writeError(w, http.StatusBadRequest, "deployment is required")
 		return
 	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	previous, _, _ := s.Router.Deployment()
 	var appliedWarning *routing.AppliedWarning
 	if err := s.Router.Apply(r.Context(), candidate.Model); err != nil && !errors.As(err, &appliedWarning) {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -271,7 +274,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, u *auth.Use
 	if err := s.DB.SetSetting(context.WithoutCancel(r.Context()), deploymentDraft, candidate.Model); err != nil {
 		warnings = append(warnings, "Deployment applied. Could not save the draft.")
 	}
-	s.record(r, u, audit.ConfigApplied, "")
+	s.record(r, u, audit.ConfigApplied, deploy.ChangeSummary(previous, candidate.Model))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warning": strings.Join(warnings, " ")})
 }
 
@@ -356,11 +359,16 @@ func (s *Server) handleSetKey(w http.ResponseWriter, r *http.Request, u *auth.Us
 		return
 	}
 	name := r.PathValue("name")
-	if err := s.Router.SetKey(name, strings.TrimSpace(in.Value)); err != nil {
+	var warning *routing.KeySavedWarning
+	if err := s.Router.SetKey(name, strings.TrimSpace(in.Value)); err != nil && !errors.As(err, &warning) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.record(r, u, audit.KeySet, name)
+	if warning != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warning": warning.Error()})
+		return
+	}
 	writeOK(w)
 }
 

@@ -67,7 +67,7 @@ func TestCallbackAdmissionAfterRouteReturn(t *testing.T) {
 	}}
 	var batch usage.Batch
 	// A nil set makes unintended lease access fail immediately.
-	_, err := (*routerSet)(nil).run(ctx, &route{router: engine}, nil, nil, "", &batch)
+	_, err := (*routerSet)(nil).run(ctx, &route{router: engine}, nil, nil, switchyard.RequestMetadata{}, &batch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestAdmittedCallbackDrainsIntoBatch(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		_, _ = set.run(t.Context(), &route{router: engine}, nil, request, "", &batch)
+		_, _ = set.run(t.Context(), &route{router: engine}, nil, request, switchyard.RequestMetadata{}, &batch)
 	}()
 	receive(t, routeReturned)
 	select {
