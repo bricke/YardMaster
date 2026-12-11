@@ -1,15 +1,4 @@
-// Package jev lets TypeSafe's Jev act as the judge of Switchyard's capability classifier.
-//
-// Switchyard's judge speaks chat formats only; Jev answers typed questions about a state
-// (POST /v1/systemone). The adapter is an OpenAI Chat Completions endpoint on loopback
-// that Switchyard reaches as an ordinary openai_chat provider. For each judge request it
-// asks Jev two questions in one call, the probability that the efficient model succeeds
-// (a Noul) and the capability rule that best describes the task (a Choice), and answers
-// with the CapabilityClassifierDecision JSON Switchyard expects. The rule's boundary
-// follows from the rule, in code.
-//
-// The TypeSafe key is the provider key Switchyard sends as the bearer token; the adapter
-// passes it on and keeps nothing. Other judge modes (escalation, custom) are refused.
+// Package jev adapts a capability judge request to the TypeSafe evaluation API.
 package jev
 
 import (
@@ -21,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"math"
 	"net/http"
 	"regexp"
@@ -29,17 +17,8 @@ import (
 	"time"
 )
 
-// PathPrefix is where the adapter serves its OpenAI-compatible API. A provider whose base
-// URL is BaseURL(port) is a Jev provider.
-const PathPrefix = "/typesafe/v1"
-
 // DefaultUpstream is TypeSafe's evaluation endpoint.
 const DefaultUpstream = "https://api.typesafe.ai/v1/systemone"
-
-// BaseURL is the base URL Switchyard's config uses for the adapter.
-func BaseURL(port int) string {
-	return fmt.Sprintf("http://127.0.0.1:%d%s", port, PathPrefix)
-}
 
 // The judge's response_format names the verdict schema, which tells the judge modes apart.
 const capabilitySchema = "CapabilityClassifierDecision"
@@ -53,9 +32,6 @@ const trailingInstruction = "Route the conversation above. Output ONLY the routi
 // code. A request Jev still finds too long is retried once with half.
 const maxMessageChars = 30000
 
-const maxBody = 32 << 20
-
-// Adapter is the http.Handler Switchyard calls.
 type Adapter struct {
 	upstream string
 	client   *http.Client
@@ -63,31 +39,12 @@ type Adapter struct {
 
 // New returns an adapter that calls Jev at upstream (DefaultUpstream in production).
 func New(upstream string) *Adapter {
-	return &Adapter{upstream: upstream, client: &http.Client{Timeout: 30 * time.Second}}
+	return &Adapter{upstream: upstream, client: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
-
-func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch {
-	case r.URL.Path == PathPrefix+"/chat/completions" && r.Method == http.MethodPost:
-		a.handleChat(w, r)
-	case r.URL.Path == PathPrefix+"/models" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{
-			map[string]any{"id": "jev-latest", "object": "model", "owned_by": "typesafe"},
-		}})
-	default:
-		writeError(w, http.StatusNotFound, "not_found", "the Jev adapter serves only chat completions")
-	}
-}
-
-// ---- the chat request Switchyard sends ----
 
 type chatRequest struct {
-	Model         string        `json:"model"`
-	Messages      []chatMessage `json:"messages"`
-	Stream        bool          `json:"stream"`
-	StreamOptions *struct {
-		IncludeUsage bool `json:"include_usage"`
-	} `json:"stream_options"`
+	Model          string        `json:"model"`
+	Messages       []chatMessage `json:"messages"`
 	ResponseFormat *struct {
 		Type       string `json:"type"`
 		JSONSchema *struct {
@@ -267,17 +224,28 @@ func questions(rules []rule) map[string]any {
 
 // ---- handling ----
 
-func (a *Adapter) handleChat(w http.ResponseWriter, r *http.Request) {
-	key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || strings.TrimSpace(key) == "" {
-		writeError(w, http.StatusUnauthorized, "authentication_error", "no TypeSafe API key: set the provider's key in YardMaster's setup wizard")
-		return
+type invalidJudge string
+
+func (e invalidJudge) Error() string { return string(e) }
+
+// Judge evaluates a buffered Chat-format classifier request in process.
+func (a *Adapter) Judge(ctx context.Context, key, model string, body []byte, dispatch func() func(status, inputTokens int)) (json.RawMessage, error) {
+	if strings.TrimSpace(key) == "" {
+		return nil, invalidJudge("Jev requires an API key")
 	}
 	var req chatRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "the request body isn't valid JSON")
-		return
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, invalidJudge("invalid judge request")
 	}
+	req.Model = model
+	content, tokens, err := a.judge(ctx, key, &req, dispatch)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(completion(modelOr(model), content, tokens))
+}
+
+func (a *Adapter) judge(ctx context.Context, key string, req *chatRequest, dispatch func() func(status, inputTokens int)) (string, int, error) {
 	var system strings.Builder
 	for _, m := range req.Messages {
 		if m.Role == "system" || m.Role == "developer" {
@@ -285,41 +253,48 @@ func (a *Adapter) handleChat(w http.ResponseWriter, r *http.Request) {
 			system.WriteString("\n")
 		}
 	}
-	if !isCapabilityJudge(&req, system.String()) {
-		writeError(w, http.StatusBadRequest, "invalid_request_error",
-			"Jev can only be the judge of a classifier route in capability mode; it can't answer requests or judge other modes")
-		return
+	if !isCapabilityJudge(req, system.String()) {
+		return "", 0, invalidJudge("Jev can only judge a classifier route in capability mode")
 	}
 	rules := card(system.String())
 
 	var out *jevResponse
-	var err error
 	for limit := maxMessageChars; ; limit /= 2 {
 		st, ok := state(req.Messages, limit)
 		if !ok {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "the judge request has no user message to judge")
-			return
+			return "", 0, invalidJudge("the judge request has no user message to judge")
 		}
-		out, err = a.ask(r.Context(), key, jevRequest{Model: modelOr(req.Model), State: st, Questions: questions(rules)})
-		var ue *upstreamError
-		if limit == maxMessageChars && errors.As(err, &ue) && ue.status == http.StatusBadRequest && strings.Contains(ue.body, "max_tokens_exceeded") {
-			continue
+		var observe func(status, inputTokens int)
+		if dispatch != nil {
+			observe = dispatch()
+		}
+		result, err := a.ask(ctx, key, jevRequest{Model: modelOr(req.Model), State: st, Questions: questions(rules)})
+		var ue *UpstreamError
+		if err != nil {
+			if errors.As(err, &ue) {
+				if observe != nil {
+					observe(ue.Status, -1)
+				}
+				if limit == maxMessageChars && ue.Status == http.StatusBadRequest && strings.Contains(ue.body, "max_tokens_exceeded") {
+					continue
+				}
+			} else if observe != nil {
+				observe(0, -1)
+			}
+			return "", 0, err
+		}
+		out = result
+		if observe != nil {
+			observe(http.StatusOK, out.Usage.InputTokens)
 		}
 		break
 	}
-	if err != nil {
-		a.writeUpstreamError(w, err)
-		return
-	}
 	verdict, err := toVerdict(out, rules)
 	if err != nil {
-		slog.Warn("Jev answer unusable", "err", err)
-		writeError(w, http.StatusBadGateway, "upstream_error", "Jev's answer was incomplete")
-		return
+		return "", 0, errors.New("Jev's answer was incomplete")
 	}
 	content, _ := json.Marshal(verdict)
-	// The model callers configured (e.g. jev-latest), so usage records match the target.
-	writeCompletion(w, &req, modelOr(req.Model), string(content), out.Usage.InputTokens)
+	return string(content), out.Usage.InputTokens, nil
 }
 
 func modelOr(m string) string {
@@ -352,13 +327,13 @@ func toVerdict(out *jevResponse, rules []rule) (verdict, error) {
 	return v, nil
 }
 
-type upstreamError struct {
-	status     int
+type UpstreamError struct {
+	Status     int
+	RetryAfter string
 	body       string
-	retryAfter string
 }
 
-func (e *upstreamError) Error() string { return fmt.Sprintf("TypeSafe answered %d", e.status) }
+func (e *UpstreamError) Error() string { return fmt.Sprintf("TypeSafe answered %d", e.Status) }
 
 func (a *Adapter) ask(ctx context.Context, key string, jr jevRequest) (*jevResponse, error) {
 	body, err := json.Marshal(jr)
@@ -382,7 +357,7 @@ func (a *Adapter) ask(ctx context.Context, key string, jr jevRequest) (*jevRespo
 	}
 	if resp.StatusCode != http.StatusOK {
 		// The error body is TypeSafe's error code, never the state.
-		return nil, &upstreamError{status: resp.StatusCode, body: string(data), retryAfter: resp.Header.Get("Retry-After")}
+		return nil, &UpstreamError{Status: resp.StatusCode, body: string(data), RetryAfter: resp.Header.Get("Retry-After")}
 	}
 	var out jevResponse
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -391,89 +366,18 @@ func (a *Adapter) ask(ctx context.Context, key string, jr jevRequest) (*jevRespo
 	return &out, nil
 }
 
-// writeUpstreamError keeps the status classes Switchyard's retries depend on: 429 and 5xx
-// are retried, other 4xx aren't.
-func (a *Adapter) writeUpstreamError(w http.ResponseWriter, err error) {
-	var ue *upstreamError
-	switch {
-	case errors.As(err, &ue):
-		slog.Warn("TypeSafe refused a judge call", "status", ue.status, "body", truncate(ue.body, 200))
-		switch {
-		case ue.status == http.StatusUnauthorized || ue.status == http.StatusForbidden:
-			writeError(w, ue.status, "authentication_error", "TypeSafe refused the API key")
-		case ue.status == http.StatusTooManyRequests:
-			if ue.retryAfter != "" {
-				w.Header().Set("Retry-After", ue.retryAfter)
-			}
-			writeError(w, ue.status, "rate_limit_error", "TypeSafe's rate limit was reached")
-		case ue.status >= 500:
-			writeError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("TypeSafe answered %d", ue.status))
-		default:
-			writeError(w, ue.status, "invalid_request_error", "TypeSafe refused the request: "+truncate(ue.body, 200))
-		}
-	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
-		writeError(w, http.StatusGatewayTimeout, "timeout", "TypeSafe didn't answer in time")
-	default:
-		slog.Warn("calling TypeSafe", "err", err)
-		writeError(w, http.StatusBadGateway, "upstream_error", "couldn't reach TypeSafe")
+func completion(model, content string, inputTokens int) map[string]any {
+	return map[string]any{
+		"id": "chatcmpl-jev-" + randomID(), "object": "chat.completion", "created": time.Now().Unix(), "model": model,
+		"choices": []any{map[string]any{
+			"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content},
+		}},
+		"usage": map[string]int{"prompt_tokens": inputTokens, "completion_tokens": 0, "total_tokens": inputTokens},
 	}
-}
-
-func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n] + "…"
-	}
-	return s
-}
-
-// ---- the chat response ----
-
-func writeCompletion(w http.ResponseWriter, req *chatRequest, model, content string, inputTokens int) {
-	id := "chatcmpl-jev-" + randomID()
-	created := time.Now().Unix()
-	usage := map[string]int{"prompt_tokens": inputTokens, "completion_tokens": 0, "total_tokens": inputTokens}
-	if !req.Stream {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"id": id, "object": "chat.completion", "created": created, "model": model,
-			"choices": []any{map[string]any{
-				"index": 0, "finish_reason": "stop",
-				"message": map[string]any{"role": "assistant", "content": content},
-			}},
-			"usage": usage,
-		})
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	chunk := func(choices []any, extra map[string]any) {
-		c := map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": choices}
-		for k, v := range extra {
-			c[k] = v
-		}
-		b, _ := json.Marshal(c)
-		fmt.Fprintf(w, "data: %s\n\n", b)
-	}
-	chunk([]any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "content": content}, "finish_reason": nil}}, nil)
-	chunk([]any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, nil)
-	if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
-		chunk([]any{}, map[string]any{"usage": usage})
-	}
-	fmt.Fprint(w, "data: [DONE]\n\n")
 }
 
 func randomID() string {
 	b := make([]byte, 12)
 	rand.Read(b)
 	return hex.EncodeToString(b)
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
-}
-
-// writeError answers in OpenAI's error shape, which Switchyard's client reads.
-func writeError(w http.ResponseWriter, status int, kind, msg string) {
-	writeJSON(w, status, map[string]any{"error": map[string]string{"type": kind, "message": msg}})
 }

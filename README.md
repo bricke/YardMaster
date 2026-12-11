@@ -6,17 +6,13 @@
 [![Svelte 5](https://img.shields.io/badge/svelte-5-FF3E00?logo=svelte&logoColor=white)](web/package.json)
 [![Docker image](https://img.shields.io/badge/docker-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/bricke/YardMaster/pkgs/container/yardmaster)
 
-YardMaster is software with two proxies inside, delivered as a Docker image:
-
-- **YardMaster's gateway** is what your team's tools talk to. It checks each person's token, strips
-  it off, labels the request with who sent it, and passes it on.
-- **[Switchyard](https://github.com/NVIDIA-NeMo/Switchyard)** is the LLM router behind it. It picks
-  a model for each request and forwards the request to the provider, translating between the
-  OpenAI and Anthropic API formats where needed.
+YardMaster is a self-hosted gateway. It authenticates callers, uses the embedded
+Switchyard SDK to select a model, and sends the request directly to the provider.
+The SDK translates between OpenAI and Anthropic formats.
 
 ```
-tools (Claude Code, Codex, SDKs…) ──ym_ token──▶ YardMaster gateway ──▶ Switchyard ──▶ providers
-browsers ──────────────session─────────────────▶ YardMaster UI          (container only)
+Tools    -- API token --> YardMaster /v1 -- provider HTTP --> model providers
+Browsers -- session ----> YardMaster UI and admin API
 ```
 
 Prompts and responses pass through but are never stored. YardMaster keeps only metadata: who sent
@@ -24,12 +20,12 @@ a request, the route and model, how many tokens, how long it took, and whether i
 
 ![Dashboard](docs/images/dashboard.png)
 
-## Set up routing without writing TOML
+## Set up routing
 
 A wizard takes you through providers, models and routes. A route can send easy requests to a cheap
 model and hard ones to a strong model, with a judge model deciding. YardMaster checks the config
-with Switchyard itself, shows what changed, and restarts the router gracefully. If the router
-doesn't come back healthy, the previous config goes back automatically.
+with the embedded Switchyard SDK and shows what changed. An apply publishes a new deployment.
+Requests in flight finish on the deployment they started with.
 
 ![Routes in the setup wizard](docs/images/setup-routes.png)
 
@@ -84,16 +80,13 @@ the image yourself, and how to run YardMaster without Docker.
   committing.
 - [Architecture](docs/architecture.md): components, request paths, data on disk and the code
   layout.
-- [Switchyard reference](docs/switchyard-reference.md): the parts of Switchyard that YardMaster
-  relies on.
 - [Security](SECURITY.md): how to report a vulnerability, and what's in scope.
 - [Contributing](CONTRIBUTING.md): issues and suggestions are welcome; pull requests aren't
   accepted yet.
 
 ## Design principles
 
-- **Upstream stays untouched.** Switchyard is used through its public CLI, configuration and HTTP
-  API. There's no fork and no patches, so upgrading Switchyard means changing a pinned version.
+- **Upstream stays untouched.** YardMaster embeds the public Switchyard Go SDK and its WASM guest.
 - **Honest numbers.** Unknown values show as unknown, never as zero. Costs are estimates and are
   labeled as such.
 - **Secrets stay secret.** Keys, tokens and passwords are never shown, returned or logged.

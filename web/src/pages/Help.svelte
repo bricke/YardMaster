@@ -4,7 +4,7 @@
   import PageHeader from '../lib/components/PageHeader.svelte'
   import Card from '../lib/components/Card.svelte'
   import StrategyDetail from '../lib/components/StrategyDetail.svelte'
-  import { strategies, byType, judgeAdvice, SWITCHYARD_VERSION } from '../lib/strategies.js'
+  import { strategies, byType, judgeAdvice } from '../lib/strategies.js'
   import { api } from '../lib/api.js'
 
   let routes = $state([])
@@ -46,7 +46,7 @@
         <tbody>
           {#each strategies as s}
             <tr>
-              <td class="nowrap"><a href={`#${s.type}`}>{s.name}</a>{#if !s.wizard}<br /><span class="muted small">TOML only</span>{/if}</td>
+              <td class="nowrap"><a href={`#${s.type}`}>{s.name}</a></td>
               <td>{s.summary}</td>
               <td>{s.models}</td>
               <td>{s.extraCalls}</td>
@@ -59,19 +59,18 @@
 
   {#each strategies as s}
     <section id={s.type}>
-      <Card title={s.name} subtitle={s.wizard ? '' : 'Set up through Edit TOML'}>
+      <Card title={s.name}>
         <StrategyDetail strategy={s} showJudge={false} />
       </Card>
     </section>
   {/each}
 
   <section id="judge">
-    <Card title="Choosing a judge" subtitle="For the classifier, escalation, composite and custom strategies">
+    <Card title="Choosing a judge" subtitle="For capability classifier routes">
       <ul>{#each judgeAdvice as a}<li>{a}</li>{/each}</ul>
     </Card>
   </section>
 
-  <p class="muted small">Written for Switchyard {SWITCHYARD_VERSION}, the router inside this YardMaster.</p>
 </div>
 
 <style>

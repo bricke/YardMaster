@@ -45,10 +45,6 @@ type Settings struct {
 	Auth  string
 	Proxy ProxySettings
 
-	SwitchyardBin  string
-	SwitchyardPort int
-	// JudgePort is the loopback port of the adapter that lets TypeSafe's Jev be a judge.
-	JudgePort int
 	// TypeSafeURL is Jev's evaluation endpoint.
 	TypeSafeURL       string
 	SwitchyardVersion string
@@ -71,15 +67,13 @@ type ProxySettings struct {
 // invalid, so a typo stops the container at start instead of being ignored.
 func Load() (Settings, error) {
 	s := Settings{
-		DataDir:           env("YARDMASTER_DATA", "/data"),
-		AdminPassword:     os.Getenv("YARDMASTER_ADMIN_PASSWORD"),
-		SecretKey:         os.Getenv("YARDMASTER_SECRET_KEY"),
-		PublicHost:        strings.TrimSpace(os.Getenv("YARDMASTER_PUBLIC_HOST")),
-		TLS:               env("YARDMASTER_TLS", TLSAuto),
-		Auth:              env("YARDMASTER_AUTH", AuthBuiltin),
-		SwitchyardBin:     env("YARDMASTER_SWITCHYARD_BIN", "switchyard-server"),
-		SwitchyardVersion: env("YARDMASTER_SWITCHYARD_VERSION", "unknown"),
-		TypeSafeURL:       env("YARDMASTER_TYPESAFE_URL", "https://api.typesafe.ai/v1/systemone"),
+		DataDir:       env("YARDMASTER_DATA", "/data"),
+		AdminPassword: os.Getenv("YARDMASTER_ADMIN_PASSWORD"),
+		SecretKey:     os.Getenv("YARDMASTER_SECRET_KEY"),
+		PublicHost:    strings.TrimSpace(os.Getenv("YARDMASTER_PUBLIC_HOST")),
+		TLS:           env("YARDMASTER_TLS", TLSAuto),
+		Auth:          env("YARDMASTER_AUTH", AuthBuiltin),
+		TypeSafeURL:   env("YARDMASTER_TYPESAFE_URL", "https://api.typesafe.ai/v1/systemone"),
 		Proxy: ProxySettings{
 			Secret:     os.Getenv("YARDMASTER_PROXY_SECRET"),
 			UserHeader: env("YARDMASTER_PROXY_USER_HEADER", "X-Remote-User"),
@@ -92,12 +86,6 @@ func Load() (Settings, error) {
 		return s, err
 	}
 	if s.HTTPSPort, err = intEnv("YARDMASTER_HTTPS_PORT", 8443); err != nil {
-		return s, err
-	}
-	if s.SwitchyardPort, err = intEnv("YARDMASTER_SWITCHYARD_PORT", 4000); err != nil {
-		return s, err
-	}
-	if s.JudgePort, err = intEnv("YARDMASTER_JUDGE_PORT", 4001); err != nil {
 		return s, err
 	}
 	if s.UsageRetentionDays, err = intEnv("YARDMASTER_USAGE_RETENTION_DAYS", 90); err != nil {
@@ -142,13 +130,10 @@ func Load() (Settings, error) {
 }
 
 // Paths inside the data directory (see docs/architecture.md, "Data on disk").
-func (s Settings) DBPath() string         { return filepath.Join(s.DataDir, "yardmaster.db") }
-func (s Settings) SecretsDir() string     { return filepath.Join(s.DataDir, "secrets") }
-func (s Settings) SwitchyardDir() string  { return filepath.Join(s.DataDir, "switchyard") }
-func (s Settings) ConfigPath() string     { return filepath.Join(s.SwitchyardDir(), "config.toml") }
-func (s Settings) HistoryDir() string     { return filepath.Join(s.SwitchyardDir(), "history") }
-func (s Settings) RoutingLogPath() string { return filepath.Join(s.SwitchyardDir(), "routing.jsonl") }
-func (s Settings) TLSDir() string         { return filepath.Join(s.DataDir, "tls") }
+func (s Settings) ConfigDir() string  { return filepath.Join(s.DataDir, "config") }
+func (s Settings) DBPath() string     { return filepath.Join(s.DataDir, "yardmaster.db") }
+func (s Settings) SecretsDir() string { return filepath.Join(s.DataDir, "secrets") }
+func (s Settings) TLSDir() string     { return filepath.Join(s.DataDir, "tls") }
 
 func env(name, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(name)); v != "" {

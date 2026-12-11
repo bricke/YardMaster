@@ -1,12 +1,7 @@
-// Package gateway is the /v1 proxy coworkers' tools talk to.
-//
-// For each request it authenticates the caller, strips YardMaster's own credentials,
-// labels the request for Switchyard (origin, per-person session, request ID), forwards it
-// to switchyard-server on loopback, and records the gateway's side of the usage row.
+// Package gateway authenticates /v1 requests and dispatches them to the embedded router.
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -14,16 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
-	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"strings"
 	"time"
 
 	"yardmaster/internal/auth"
 	"yardmaster/internal/httpx"
+	"yardmaster/internal/metrics"
+	"yardmaster/internal/routing"
 	"yardmaster/internal/usage"
 )
 
@@ -45,22 +38,7 @@ const (
 	BodyTimeout = 5 * time.Minute
 )
 
-// Credentials are never forwarded to Switchyard: they belong to YardMaster, and would
-// otherwise reach providers through forward_auth or fallback_client.
-var credentialHeaders = []string{
-	"Authorization", "X-Api-Key", "Cookie", "Proxy-Authorization", auth.ProxySecretHeader,
-}
-
-// Labels Switchyard records are set by the gateway alone, so callers can't claim to be
-// someone else.
-var labelHeaders = []string{
-	"X-Switchyard-Origin", "X-Switchyard-Trial-Id", "X-Switchyard-Intake-Task",
-}
-
-// Session headers Switchyard reads, in its order of precedence (switchyard protocol
-// crate, metadata.rs). The gateway prefixes the chosen value with the caller's name and
-// sends it as x-switchyard-session-id, which takes precedence over the rest, so routing
-// affinity never spans two people.
+// Session headers are checked in Switchyard's precedence order.
 var sessionHeaders = []string{
 	"X-Switchyard-Session-Id", "X-Claude-Code-Session-Id", "X-Nemo-Relay-Session-Id",
 	"X-Session-Id", "Session-Id",
@@ -69,39 +47,20 @@ var sessionHeaders = []string{
 // Identify returns the caller for a request, or an error to send back.
 type Identify func(r *http.Request) (*auth.Caller, error)
 
+type Router interface {
+	Models() ([]routing.ModelInfo, *routing.Failure)
+	Invoke(context.Context, routing.Invocation) (json.RawMessage, *routing.Failure)
+}
+
 type Gateway struct {
 	identify Identify
 	ledger   *usage.Ledger
-	proxy    *httputil.ReverseProxy
+	router   Router
+	metrics  *metrics.Sampler
 }
 
-func New(switchyardURL string, identify Identify, ledger *usage.Ledger) *Gateway {
-	target, _ := url.Parse(switchyardURL)
-	g := &Gateway{identify: identify, ledger: ledger}
-	g.proxy = &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
-			pr.Out.Host = target.Host
-		},
-		// Stream events as they arrive (also the default for text/event-stream).
-		FlushInterval: -1,
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-			ResponseHeaderTimeout: 0, // first byte can take minutes on long prompts
-			MaxIdleConnsPerHost:   64,
-			IdleConnTimeout:       90 * time.Second,
-		},
-		ModifyResponse: modifyResponse,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if errors.Is(err, context.Canceled) {
-				return // the caller went away
-			}
-			slog.Warn("gateway could not reach switchyard-server", "err", err)
-			writeError(w, r, http.StatusBadGateway, "router_unavailable",
-				"The router is not reachable right now. Try again shortly.")
-		},
-	}
-	return g
+func New(router Router, identify Identify, ledger *usage.Ledger, sampler *metrics.Sampler) *Gateway {
+	return &Gateway{identify: identify, ledger: ledger, router: router, metrics: sampler}
 }
 
 // ServeHTTP handles one /v1 request.
@@ -112,7 +71,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusUnauthorized, "invalid_api_key", err.Error())
 			return
 		}
-		g.forward(w, r)
+		models, rejected := g.router.Models()
+		if rejected != nil {
+			writeError(w, r, rejected.Status, rejected.Code, rejected.Message)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models})
 		return
 	}
 	if !routedPaths[r.URL.Path] || r.Method != http.MethodPost {
@@ -136,6 +101,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.Status, e.Error = readError(w, r, err)
 		e.LatencyMS = time.Since(start).Milliseconds()
 		g.ledger.AddGateway(e)
+		g.metrics.Observe(e.Status, time.Since(start), nil, nil)
 		return
 	}
 	var peek struct {
@@ -143,13 +109,22 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	json.Unmarshal(body, &peek)
 	e.Route = peek.Model
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
-
-	label(r, caller.Username, e.RequestID)
-
 	rec := &recorder{ResponseWriter: w, status: http.StatusOK}
-	g.forward(rec, r)
+	var batch usage.Batch
+	answer, rejected := g.router.Invoke(r.Context(), routing.Invocation{
+		Path: r.URL.Path, Body: body, SessionID: sessionID(r, caller.Username), Stream: rec, Batch: &batch,
+	})
+	if rejected != nil {
+		if rejected.RetryAfter != "" && rejected.Status == http.StatusTooManyRequests {
+			rec.Header().Set("Retry-After", rejected.RetryAfter)
+		}
+		if r.Context().Err() == nil && !rec.wrote {
+			writeError(rec, r, rejected.Status, rejected.Code, rejected.Message)
+		}
+	} else if !rec.wrote {
+		rec.Header().Set("Content-Type", "application/json")
+		_, rec.err = rec.Write(answer)
+	}
 
 	e.Status, e.LatencyMS = rec.status, time.Since(start).Milliseconds()
 	if r.Context().Err() != nil {
@@ -157,10 +132,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if rec.status == http.StatusOK {
 			e.Status = 499
 		}
+	} else if rejected != nil && rec.status == http.StatusOK {
+		e.Status, e.Error = rejected.Status, http.StatusText(rejected.Status)
+	} else if rec.err != nil {
+		e.Status, e.Error = http.StatusBadGateway, "response delivery failed"
 	} else if rec.status >= 400 {
 		e.Error = http.StatusText(rec.status)
 	}
-	g.ledger.AddGateway(e)
+	attempts := batch.Freeze(rec.err == nil && (rejected == nil || strings.HasPrefix(rec.Header().Get("Content-Type"), "text/event-stream")))
+	g.ledger.AddGateway(e, attempts...)
+	g.metrics.Observe(e.Status, time.Since(start), &batch, attempts)
 }
 
 // readError answers a request whose body couldn't be read, and returns the status and
@@ -185,33 +166,16 @@ func readError(w http.ResponseWriter, r *http.Request, err error) (int, string) 
 	return http.StatusBadRequest, "the request body couldn't be read"
 }
 
-func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
-	for _, h := range credentialHeaders {
-		r.Header.Del(h)
-	}
-	g.proxy.ServeHTTP(w, r)
-}
-
-// label sets the headers Switchyard records, replacing any the caller sent.
-func label(r *http.Request, username, requestID string) {
-	session := ""
-	for _, h := range sessionHeaders {
-		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
-			session = v
-			break
+func sessionID(r *http.Request, username string) string {
+	for _, name := range sessionHeaders {
+		if value := strings.TrimSpace(r.Header.Get(name)); value != "" {
+			return username + ":" + value
 		}
 	}
-	if session == "" {
-		session = codexSession(r.Header.Get("X-Codex-Turn-Metadata"))
+	if session := codexSession(r.Header.Get("X-Codex-Turn-Metadata")); session != "" {
+		return username + ":" + session
 	}
-	for _, h := range labelHeaders {
-		r.Header.Del(h)
-	}
-	r.Header.Set("X-Switchyard-Origin", username)
-	r.Header.Set("X-Switchyard-Trial-Id", requestID)
-	if session != "" {
-		r.Header.Set("X-Switchyard-Session-Id", username+":"+session)
-	}
+	return ""
 }
 
 // codexSession reads the session ID Codex puts inside its turn-metadata header.
@@ -224,27 +188,6 @@ func codexSession(v string) string {
 	}
 	json.Unmarshal([]byte(v), &m)
 	return m.SessionID
-}
-
-// modifyResponse hides provider and router internals on 5xx: the caller gets a
-// generic 502 in the error shape its SDK expects. 4xx pass through unchanged, because
-// the caller can act on them ("context too long").
-func modifyResponse(resp *http.Response) error {
-	if resp.StatusCode < 500 {
-		return nil
-	}
-	detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
-	slog.Warn("upstream error", "status", resp.StatusCode, "path", resp.Request.URL.Path,
-		"detail", strings.TrimSpace(string(detail)))
-	msg := fmt.Sprintf("The model provider or router failed (status %d). Try again, or ask your admin to check the Health page.", resp.StatusCode)
-	body := errorBody(resp.Request.URL.Path, "upstream_error", msg)
-	resp.StatusCode = http.StatusBadGateway
-	resp.Status = "502 Bad Gateway"
-	resp.Header = http.Header{"Content-Type": {"application/json"}}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
-	return nil
 }
 
 // writeError sends an error in the shape the caller's SDK expects: Anthropic's on
@@ -301,6 +244,7 @@ type recorder struct {
 	http.ResponseWriter
 	status int
 	wrote  bool
+	err    error
 }
 
 func (r *recorder) WriteHeader(code int) {
@@ -313,12 +257,6 @@ func (r *recorder) WriteHeader(code int) {
 func (r *recorder) Write(b []byte) (int, error) {
 	r.wrote = true
 	return r.ResponseWriter.Write(b)
-}
-
-func (r *recorder) Flush() {
-	if f, ok := r.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
 }
 
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

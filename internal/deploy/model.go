@@ -1,26 +1,20 @@
-// Package deploy turns the setup wizard's model into Switchyard's deployment TOML, reads
-// applied TOML back, and applies new configs safely.
+// Package deploy validates the structured deployment edited in the setup wizard.
 package deploy
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 
-	"github.com/BurntSushi/toml"
-
-	"yardmaster/internal/jev"
 	"yardmaster/internal/secrets"
 )
 
 // Client formats Switchyard supports.
-var Formats = []string{"openai_chat", "openai_responses", "anthropic_messages"}
+var Formats = []string{"openai_chat", "openai_responses", "anthropic_messages", "jev"}
 
-// Route types the wizard builds (brief §4). Other types can still be applied as raw TOML.
+// Route types supported by the embedded router.
 const (
 	RouteAuto        = "auto"
 	RouteClassifier  = "llm_classifier"
@@ -35,8 +29,7 @@ const (
 	AuthNone = "none"
 )
 
-// Names are TOML table keys. Dots are fine: the encoder quotes such keys, and Switchyard
-// accepts them (model names like qwen3.8-27b are common).
+// Names are YardMaster aliases. Real provider model identifiers are stored separately.
 var namePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // Deployment is what the setup wizard edits.
@@ -46,7 +39,7 @@ type Deployment struct {
 	Routes  []Route  `json:"routes"`
 }
 
-// Client is how to reach a provider ([llm_clients.<name>]).
+// Client is how to reach a provider.
 type Client struct {
 	Name       string `json:"name"`
 	Format     string `json:"format"`
@@ -58,16 +51,9 @@ type Client struct {
 }
 
 // IsJev reports whether the client is YardMaster's Jev judge adapter (package jev).
-func (c Client) IsJev() bool {
-	u, err := url.Parse(c.BaseURL)
-	if err != nil {
-		return false
-	}
-	h := u.Hostname()
-	return (h == "127.0.0.1" || h == "localhost") && strings.TrimSuffix(u.Path, "/") == jev.PathPrefix
-}
+func (c Client) IsJev() bool { return c.Format == "jev" }
 
-// Target is one model on one client ([targets.<name>]).
+// Target is one model on one client.
 type Target struct {
 	Name         string `json:"name"`
 	ModelID      string `json:"model_id"`
@@ -77,7 +63,7 @@ type Target struct {
 	// Reasoning controls. Providers take different fields, so each applies only to
 	// clients that understand it (see ReasoningControls below).
 
-	// ReasoningEffort is forced on every request (Switchyard's target reasoning_effort):
+	// ReasoningEffort is forced on completion requests (Switchyard's target reasoning_effort):
 	// reasoning_effort on openai_chat, reasoning.effort on openai_responses.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	// AnthropicEffort sets output_config.effort, for Claude models with adaptive thinking
@@ -101,7 +87,7 @@ var (
 
 const minThinkingBudget = 1024
 
-// Route is what callers name as their model ([routes.<name>]).
+// Route is what callers name as their model.
 type Route struct {
 	Name          string `json:"name"`
 	ID            string `json:"id"`
@@ -126,7 +112,7 @@ type Route struct {
 }
 
 // Validate checks what YardMaster can check itself, with messages that name the field.
-// Switchyard's --dry-run checks the rest.
+// The router registry passes the result to the SDK for further validation.
 func (d *Deployment) Validate() error {
 	var errs []string
 	add := func(format string, args ...any) { errs = append(errs, fmt.Sprintf(format, args...)) }
@@ -138,9 +124,6 @@ func (d *Deployment) Validate() error {
 		formats[c.Name] = c.Format
 		if c.IsJev() {
 			jevClients[c.Name] = true
-			if c.Format != "openai_chat" {
-				add("provider %q: TypeSafe's Jev is reached through YardMaster's adapter, which speaks openai_chat", c.Name)
-			}
 		}
 		switch {
 		case c.Name == "":
@@ -154,15 +137,20 @@ func (d *Deployment) Validate() error {
 		if !slices.Contains(Formats, c.Format) {
 			add("provider %q: format must be one of %s", c.Name, strings.Join(Formats, ", "))
 		}
-		if !strings.HasPrefix(c.BaseURL, "http://") && !strings.HasPrefix(c.BaseURL, "https://") {
+		if c.Format != "jev" && !strings.HasPrefix(c.BaseURL, "http://") && !strings.HasPrefix(c.BaseURL, "https://") {
 			add("provider %q: base URL must start with http:// or https://", c.Name)
 		}
 		switch c.Auth {
 		case AuthKey:
-			if !secrets.ValidName(c.KeyEnv) {
+			if c.KeyEnv == "" {
+				add("provider %q: select an API key name for this destination", c.Name)
+			} else if !secrets.ValidName(c.KeyEnv) {
 				add("provider %q: key variable must look like OPENROUTER_API_KEY, outside YARDMASTER_*", c.Name)
 			}
 		case AuthNone:
+			if c.Format == "jev" {
+				add("provider %q: Jev requires an API key", c.Name)
+			}
 		default:
 			add("provider %q: choose whether it needs an API key", c.Name)
 		}
@@ -303,104 +291,9 @@ func (d *Deployment) Validate() error {
 	return nil
 }
 
-// ---- TOML generation ----
+// ---- Routes ----
 
-type tomlFile struct {
-	SchemaVersion int                   `toml:"schema_version"`
-	LLMClients    map[string]tomlClient `toml:"llm_clients"`
-	Targets       map[string]tomlTarget `toml:"targets"`
-	Routes        map[string]tomlRoute  `toml:"routes"`
-}
-
-type tomlClient struct {
-	Format     string `toml:"format"`
-	BaseURL    string `toml:"base_url"`
-	APIKeyEnv  string `toml:"api_key_env,omitempty"`
-	MaxRetries *int   `toml:"max_retries,omitempty"`
-	TimeoutMS  *int   `toml:"timeout_ms,omitempty"`
-}
-
-type tomlTarget struct {
-	ID              string         `toml:"id"`
-	LLMClient       string         `toml:"llm_client"`
-	SystemPrompt    string         `toml:"system_prompt,omitempty"`
-	ReasoningEffort string         `toml:"reasoning_effort,omitempty"`
-	ExtraBody       map[string]any `toml:"extra_body,omitempty"`
-}
-
-type tomlRoute struct {
-	ID               string    `toml:"id"`
-	Type             string    `toml:"type"`
-	ContextWindow    *int      `toml:"context_window,omitempty"`
-	Target           string    `toml:"target,omitempty"`
-	Targets          []string  `toml:"targets,omitempty"`
-	Weights          []float64 `toml:"weights,omitempty"`
-	CapableTarget    string    `toml:"capable_target,omitempty"`
-	EfficientTarget  string    `toml:"efficient_target,omitempty"`
-	Mode             string    `toml:"mode,omitempty"`
-	ClassifierTarget string    `toml:"classifier_target,omitempty"`
-	StrongTarget     string    `toml:"strong_target,omitempty"`
-	WeakTarget       string    `toml:"weak_target,omitempty"`
-	BaseThreshold    *float64  `toml:"base_threshold,omitempty"`
-	ThresholdStep    *float64  `toml:"threshold_step,omitempty"`
-	ClassifyTrigger  string    `toml:"classify_trigger,omitempty"`
-}
-
-// TOML renders the deployment as Switchyard's native TOML.
-func (d *Deployment) TOML() (string, error) {
-	f := tomlFile{
-		SchemaVersion: 1,
-		LLMClients:    map[string]tomlClient{},
-		Targets:       map[string]tomlTarget{},
-		Routes:        map[string]tomlRoute{},
-	}
-	for _, c := range d.Clients {
-		tc := tomlClient{Format: c.Format, BaseURL: c.BaseURL, MaxRetries: c.MaxRetries, TimeoutMS: c.TimeoutMS}
-		if c.Auth == AuthKey {
-			tc.APIKeyEnv = c.KeyEnv
-		}
-		f.LLMClients[c.Name] = tc
-	}
-	for _, t := range d.Targets {
-		tt := tomlTarget{ID: t.ModelID, LLMClient: t.Client, SystemPrompt: t.SystemPrompt, ReasoningEffort: t.ReasoningEffort}
-		extra := map[string]any{}
-		if t.AnthropicEffort != "" {
-			extra["output_config"] = map[string]any{"effort": t.AnthropicEffort}
-		}
-		if t.ThinkingBudget > 0 {
-			extra["thinking"] = map[string]any{"type": "enabled", "budget_tokens": t.ThinkingBudget}
-		}
-		if t.EnableThinking != nil {
-			extra["chat_template_kwargs"] = map[string]any{"enable_thinking": *t.EnableThinking}
-		}
-		if len(extra) > 0 {
-			tt.ExtraBody = extra
-		}
-		f.Targets[t.Name] = tt
-	}
-	for _, r := range d.Routes {
-		tr := tomlRoute{ID: r.ID, Type: r.Type, ContextWindow: r.ContextWindow}
-		switch r.Type {
-		case RoutePassthrough:
-			tr.Target = r.Target
-		case RouteRandom:
-			tr.Targets = r.Targets
-			tr.Weights = r.Weights
-		case RouteAuto:
-			tr.CapableTarget, tr.EfficientTarget = r.CapableTarget, r.EfficientTarget
-		case RouteClassifier:
-			tr.Mode = "capability"
-			tr.ClassifierTarget, tr.StrongTarget, tr.WeakTarget = r.ClassifierTarget, r.StrongTarget, r.WeakTarget
-			tr.BaseThreshold, tr.ThresholdStep, tr.ClassifyTrigger = r.BaseThreshold, r.ThresholdStep, r.ClassifyTrigger
-		}
-		f.Routes[r.Name] = tr
-	}
-	var buf bytes.Buffer
-	buf.WriteString("# Generated by YardMaster's setup wizard. Edits made here are replaced on the next apply.\n")
-	enc := toml.NewEncoder(&buf)
-	enc.Indent = ""
-	if err := enc.Encode(f); err != nil {
-		return "", err
-	}
-	return buf.String(), nil
+type RouteStrategy struct {
+	ID       string `json:"id"`
+	Strategy string `json:"strategy"`
 }

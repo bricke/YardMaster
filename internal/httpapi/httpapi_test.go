@@ -20,10 +20,10 @@ import (
 	"yardmaster/internal/gateway"
 	"yardmaster/internal/httpx"
 	"yardmaster/internal/metrics"
+	"yardmaster/internal/routing"
 	"yardmaster/internal/secrets"
 	"yardmaster/internal/settings"
 	"yardmaster/internal/store"
-	"yardmaster/internal/supervisor"
 	"yardmaster/internal/tlsca"
 	"yardmaster/internal/usage"
 )
@@ -37,14 +37,16 @@ func newServer(t *testing.T, cfg settings.Settings) (*Server, http.Handler) {
 	}
 	db := store.OpenTest(t)
 	keys, _ := secrets.Open(filepath.Join(dir, "secrets"), "")
-	sup := supervisor.New(supervisor.Options{Bin: "false", ConfigPath: filepath.Join(dir, "config.toml"), Port: 1, ShutdownTimeout: time.Second,
-		Env: func(string) ([]string, error) { return nil, nil }})
-	applier, _ := deploy.NewApplier(db, sup, keys, filepath.Join(dir, "config.toml"), filepath.Join(dir, "history"))
+	router, err := routing.OpenRegistry(cfg.ConfigDir(), keys, cfg.TypeSafeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(router.Close)
 	prices, _ := usage.NewPrices(t.Context(), db)
 	certs, _ := tlsca.Open(filepath.Join(dir, "tls"))
-	s := New(Deps{Settings: cfg, DB: db, Auth: auth.New(db), Audit: audit.New(db), Keys: keys, Sup: sup,
-		Applier: applier, Ledger: usage.NewLedger(db, prices, applier.Parsed), Prices: prices,
-		Metrics: metrics.NewScraper(sup.URL()), TLS: certs})
+	s := New(Deps{Settings: cfg, DB: db, Auth: auth.New(db), Audit: audit.New(db), Keys: keys, Router: router,
+		Ledger: usage.NewLedger(db, prices), Prices: prices,
+		Metrics: metrics.NewSampler(), TLS: certs})
 	return s, s.Handler()
 }
 
@@ -433,5 +435,67 @@ func TestReadJSONReadsTheWholeBody(t *testing.T) {
 	}
 	if got := send(0, ""); got != "HTTP/1.1 200 OK" {
 		t.Errorf("empty body: %q, want 200", got)
+	}
+}
+
+func TestDeploymentDestinationCanExplicitlyReuseSharedKey(t *testing.T) {
+	s, h := newServer(t, settings.Settings{})
+	admin, err := s.Auth.CreateAdmin(t.Context(), "admin", "correct horse battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, err := s.Auth.NewSession(t.Context(), admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := do(h, "PUT", "/api/admin/keys/SHARED_API_KEY", `{"value":"managed-test-key"}`, cookie); response.Code != 200 {
+		t.Fatalf("save managed key: status %d", response.Code)
+	}
+	t.Setenv("ENV_TEST_API_KEY", "environment-test-key")
+	clients := []deploy.Client{
+		{Name: "first", BaseURL: "https://original.example/v1", Format: "openai_chat", Auth: deploy.AuthKey, KeyEnv: "SHARED_API_KEY"},
+		{Name: "second", BaseURL: "https://shared.example/v1", Format: "openai_chat", Auth: deploy.AuthKey, KeyEnv: "SHARED_API_KEY"},
+	}
+	model := deploy.Deployment{
+		Clients: clients,
+		Targets: []deploy.Target{{Name: "first-target", Client: "first", ModelID: "fixture"}},
+		Routes:  []deploy.Route{{Name: "first-route", ID: "first-route", Type: deploy.RoutePassthrough, Target: "first-target"}},
+	}
+	apply := func(want int) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"model": model})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := do(h, "POST", "/api/admin/deployment/apply", string(body), cookie)
+		if got.Code != want {
+			t.Fatalf("apply status %d, want %d", got.Code, want)
+		}
+	}
+
+	apply(200)
+	clients[0].BaseURL = "https://new.example/v1"
+	clients[0].KeyEnv = ""
+	apply(400)
+	active, _, _ := s.Router.Deployment()
+	if active.Clients[0].BaseURL != "https://original.example/v1" || active.Clients[0].KeyEnv != "SHARED_API_KEY" {
+		t.Fatal("a rejected apply changed the active binding")
+	}
+
+	clients[0].KeyEnv = "SHARED_API_KEY"
+	apply(200)
+	clients[0].KeyEnv = "ENV_TEST_API_KEY"
+	apply(200)
+	active, _, _ = s.Router.Deployment()
+	if active.Clients[0].BaseURL != clients[0].BaseURL || active.Clients[0].KeyEnv != "ENV_TEST_API_KEY" || active.Clients[1].KeyEnv != "SHARED_API_KEY" {
+		t.Fatal("apply did not publish each destination and key name together")
+	}
+	status, err := s.Keys.Status("SHARED_API_KEY")
+	if err != nil || status != secrets.FromUI {
+		t.Fatal("changing the destination affected the stored shared key")
+	}
+	response := do(h, "GET", "/api/admin/keys", "", cookie)
+	if strings.Contains(response.Body.String(), "managed-test-key") || strings.Contains(response.Body.String(), "environment-test-key") {
+		t.Fatal("key inventory exposed credential values")
 	}
 }

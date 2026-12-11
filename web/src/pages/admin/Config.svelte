@@ -1,6 +1,4 @@
 <script>
-  // The setup wizard: providers → models → routes → review and apply. Advanced users
-  // can edit the TOML directly, and restore a previously applied config from history.
   import { tick } from 'svelte'
   import PageHeader from '../../lib/components/PageHeader.svelte'
   import Card from '../../lib/components/Card.svelte'
@@ -18,14 +16,11 @@
   let tab = $state('wizard')
   let step = $state(0)
   let model = $state({ clients: [], targets: [], routes: [] })
-  let source = $state('')
-  let currentToml = $state('')
+  let configured = $state(false)
   // Choices the backend validates against, so both sides use one list.
   let formats = $state([])
   let openAIEfforts = $state([])
   let anthropicEfforts = $state([])
-  // Where YardMaster's Jev judge adapter listens (package jev).
-  let typesafeURL = $state('')
   let keys = $state({})
   let encrypted = $state(false)
   let error = $state('')
@@ -38,10 +33,9 @@
   // Shown next to the provider after its key is saved: { name, text }.
   let keyNotice = $state(null)
 
-  let rawToml = $state('')
   // The strategy shown in the help dialog, or null.
   let helpFor = $state(null)
-  const wizardStrategies = strategies.filter((x) => x.wizard).map((x) => [x.type, x.name])
+  const wizardStrategies = strategies.map((x) => [x.type, x.name])
   let history = $state([])
   let historyView = $state(null)
 
@@ -63,13 +57,10 @@
         targets: d.model?.targets ?? [],
         routes: d.model?.routes ?? [],
       }
-      source = d.source
-      currentToml = d.toml
-      rawToml = d.toml
+      configured = d.configured
       formats = d.formats
       openAIEfforts = d.openai_efforts
       anthropicEfforts = d.anthropic_efforts
-      typesafeURL = d.typesafe_base_url
       loaded = true
       await loadKeys()
     } catch (e) {
@@ -102,7 +93,7 @@
   // ---- providers ----
   function addClient(preset) {
     const c = preset === 'typesafe'
-      ? { name: 'typesafe', format: 'openai_chat', base_url: typesafeURL, auth: 'key', key_env: 'TYPESAFE_API_KEY' }
+      ? { name: 'typesafe', format: 'jev', base_url: '', auth: 'key', key_env: 'TYPESAFE_API_KEY' }
       : { ...presets[preset] }
     if (c.name) {
       let name = c.name
@@ -114,14 +105,15 @@
     revealNew()
   }
 
-  // For "Other" providers, suggest a name and key variable from the URL as it's typed,
-  // until the admin edits them (lib/naming.js).
-  function suggestFromURL(c) {
-    const others = model.clients.filter((x) => x !== c)
-    const s = suggestNames(c.base_url, others.map((x) => x.name), others.map((x) => x.key_env))
-    if (!s) return
-    if (!c.name || c.name === c.suggested_name) c.name = c.suggested_name = s.name
-    if (c.auth === 'key' && (!c.key_env || c.key_env === c.suggested_key)) c.key_env = c.suggested_key = s.key
+  function changeDestination(client, field, value) {
+    if (client[field] === value) return
+    client[field] = value
+    client.key_env = ''
+    if (field === 'base_url' && (!client.name || client.name === client.suggested_name)) {
+      const otherNames = model.clients.filter((c) => c !== client).map((c) => c.name)
+      const suggestion = suggestNames(value, otherNames)
+      if (suggestion) client.name = client.suggested_name = suggestion.name
+    }
   }
   // Bring a newly added provider, model or route into view, focus its first empty field
   // and flash it briefly, so adding one below the fold never looks like nothing happened.
@@ -156,12 +148,12 @@
     try {
       await saveDraft()
       const name = keyFor
-      const r = await api.put(`/api/admin/keys/${encodeURIComponent(name)}`, { value: keyValue })
+      await api.put(`/api/admin/keys/${encodeURIComponent(name)}`, { value: keyValue })
       keyValue = ''
       await loadKeys()
       // Close the dialog and confirm next to the provider, where the status chip updates.
       keyFor = null
-      keyNotice = { name, text: r.restarted ? 'Key saved. The router restarted to load it and is healthy.' : 'Key saved.' }
+      keyNotice = { name, text: 'Key saved.' }
       setTimeout(() => keyNotice?.name === name && (keyNotice = null), 6000)
     } catch (err) {
       keyError = err
@@ -196,12 +188,7 @@
   }
   // TypeSafe's Jev, reached through YardMaster's adapter on loopback (deploy.Client.IsJev).
   function isJev(c) {
-    try {
-      const u = new URL(c?.base_url)
-      return ['127.0.0.1', 'localhost'].includes(u.hostname) && u.pathname.replace(/\/$/, '') === '/typesafe/v1'
-    } catch {
-      return false
-    }
+    return c?.format === 'jev'
   }
   const jevTargets = $derived(new Set(model.targets.filter((t) => isJev(model.clients.find((c) => c.name === t.client))).map((t) => t.name)))
 
@@ -276,13 +263,7 @@
 
   async function viewHistory(h) {
     const r = await api.get(`/api/admin/deployment/history/${h.id}`)
-    historyView = { ...h, toml: r.toml }
-  }
-
-  function restore() {
-    rawToml = historyView.toml
-    historyView = null
-    tab = 'toml'
+    historyView = { ...h, model: r.model }
   }
 
   function applied() {
@@ -292,17 +273,14 @@
 
 <PageHeader title="Setup" subtitle="Providers, models and the routes your coworkers call. Changes take effect when you apply them.">
   {#snippet actions()}
-    {#if currentToml}<span class="chip good">✓ A config is running</span>{:else}<span class="chip warning">○ Nothing applied yet</span>{/if}
+    {#if configured}<span class="chip good">✓ A config is running</span>{:else}<span class="chip warning">○ Nothing applied yet</span>{/if}
   {/snippet}
 </PageHeader>
 <ErrorBox {error} />
 
-<Tabs tabs={[['wizard', 'Wizard'], ['toml', 'Edit TOML'], ['history', 'History']]} bind:active={tab} />
+<Tabs tabs={[['wizard', 'Wizard'], ['history', 'History']]} bind:active={tab} />
 
 {#if loaded && tab === 'wizard'}
-  {#if source === 'toml'}
-    <div class="alert warning" style="margin-bottom:16px">The running config was last applied as hand-edited TOML. Applying from the wizard replaces it with what's below.</div>
-  {/if}
   <Stepper {steps} current={step} onselect={go} />
 
   {#if step === 0}
@@ -319,6 +297,11 @@
           <option value="typesafe">TypeSafe Jev (judge only)</option>
         </select>
       {/snippet}
+      <datalist id="provider-key-names">
+        {#each Object.entries(keys) as [name, status]}
+          {#if status === 'env' || status === 'ui'}<option value={name}></option>{/if}
+        {/each}
+      </datalist>
       <div class="stack">
         {#each model.clients as c, i}
           <div class="item">
@@ -329,13 +312,13 @@
                 <p class="field wide muted small">TypeSafe's Jev answers no requests: it can only be the judge of a Classifier route. YardMaster's built-in adapter connects it to the router, so there's no URL to set.</p>
               {:else}
               <label class="field"><span class="label">API format</span>
-                <select bind:value={c.format}>{#each formats as f}<option>{f}</option>{/each}</select>
+                <select bind:value={() => c.format, (value) => changeDestination(c, 'format', value)}>{#each formats.filter((f) => f !== 'jev') as f}<option>{f}</option>{/each}</select>
                 {#if hostOf(c.base_url).endsWith('openai.com') && c.format === 'openai_chat'}<span class="hint warn">OpenAI's GPT-6 models only use tools together with reasoning through openai_responses.</span>{/if}
               </label>
-              <label class="field wide"><span class="label">Base URL</span><input bind:value={c.base_url} oninput={() => suggestFromURL(c)} data-first />
+              <label class="field wide"><span class="label">Base URL</span><input bind:value={() => c.base_url, (value) => changeDestination(c, 'base_url', value)} data-first />
                 <span class="hint">Usually ends in /v1. Don't include /chat/completions.</span></label>
               <label class="field"><span class="label">API key</span>
-                <select bind:value={c.auth}><option value="key">Needs an API key</option><option value="none">No key (local server)</option></select>
+                <select bind:value={() => c.auth, (value) => changeDestination(c, 'auth', value)}><option value="key">Needs an API key</option><option value="none">No key (local server)</option></select>
               </label>
               {/if}
               <label class="field"><span class="label">Timeout (seconds)</span>
@@ -343,8 +326,8 @@
                   bind:value={() => (c.timeout_ms ? c.timeout_ms / 1000 : null), (v) => (c.timeout_ms = v > 0 ? Math.round(v * 1000) : undefined)} />
                 <span class="hint">Longest a call may take, retries and the whole answer included. Empty means no limit.</span></label>
               {#if c.auth === 'key'}
-                <label class="field"><span class="label">Key variable</span><input bind:value={c.key_env} placeholder="OPENROUTER_API_KEY" />
-                  <span class="hint">A name for where the key is kept. Set the key itself below.</span></label>
+                <label class="field"><span class="label">Key variable</span><input bind:value={c.key_env} list="provider-key-names" placeholder="OPENROUTER_API_KEY" />
+                  <span class="hint">Choose an existing key name or enter a name for a new key.</span></label>
               {/if}
             </div>
             <div class="row">
@@ -479,14 +462,6 @@
     <span class="spacer"></span>
     {#if step < 3}<button class="btn primary" onclick={() => go(step + 1)}>Next: {steps[step + 1]} →</button>{/if}
   </div>
-{:else if loaded && tab === 'toml'}
-  <div class="stack">
-    <div class="alert info">For route types the wizard doesn't cover (stage_router, composite, advisor, plan_execute…). See Switchyard's TOML schema. API keys go in <code>api_key_env</code> variables; set their values in the wizard's Providers step.</div>
-    <Card title="Deployment TOML">
-      <textarea rows="22" bind:value={rawToml} spellcheck="false" aria-label="Deployment TOML"></textarea>
-    </Card>
-    <ApplyPanel candidate={{ toml: rawToml }} onapplied={applied} />
-  </div>
 {:else if loaded && tab === 'history'}
   <Card title="Applied configs" subtitle="The last 10 applies" flush>
     <table class="data">
@@ -557,7 +532,7 @@
     <StrategyDetail strategy={byType[helpFor]} />
   {/if}
   {#snippet footer()}
-    <a class="btn" href="/help/routing" onclick={() => (helpFor = null)}>All strategies, including TOML-only ones</a>
+    <a class="btn" href="/help/routing" onclick={() => (helpFor = null)}>All routing strategies</a>
     <button class="btn primary" onclick={() => (helpFor = null)}>Close</button>
   {/snippet}
 </Modal>
@@ -567,7 +542,7 @@
     <label class="field">
       <span class="label">Key</span>
       <input type="password" bind:value={keyValue} autocomplete="off" required />
-      <span class="hint">Write-only: YardMaster never shows it again. If the running config uses it, the router restarts safely to load it.</span>
+      <span class="hint">Write-only: YardMaster never shows it again. Replacing a key updates all clients using its name.</span>
     </label>
     <ErrorBox error={keyError} />
   </form>
@@ -578,10 +553,9 @@
 </Modal>
 
 <Modal title="Config applied {historyView ? dateTime(historyView.applied_at) : ''}" open={!!historyView} onclose={() => (historyView = null)}>
-  <pre class="history">{historyView?.toml}</pre>
+  <pre class="history">{JSON.stringify(historyView?.model, null, 2)}</pre>
   {#snippet footer()}
     <button class="btn" onclick={() => (historyView = null)}>Close</button>
-    <button class="btn primary" onclick={restore}>Restore…</button>
   {/snippet}
 </Modal>
 

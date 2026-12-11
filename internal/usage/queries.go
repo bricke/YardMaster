@@ -38,8 +38,7 @@ func (f Filter) where() (string, []any) {
 	return " WHERE " + strings.Join(w, " AND "), args
 }
 
-// Totals sums a group of requests. Token counts include only requests that reported
-// them; Cost is nil when nothing was priced or any request used an unpriced model.
+// Totals sums a group of requests. Costs are known subtotals by currency.
 type Totals struct {
 	Key              string   `json:"key"`
 	Label            string   `json:"label,omitempty"`
@@ -51,20 +50,21 @@ type Totals struct {
 	RoutingTokens    int64    `json:"routing_tokens"`
 	Cost             *float64 `json:"cost"`
 	Currency         string   `json:"currency,omitempty"`
+	CostIncomplete   bool     `json:"cost_incomplete"`
 	LastAt           int64    `json:"last_at,omitempty"`
 }
 
 const totalsColumns = `COUNT(*), COALESCE(SUM(status >= 400), 0),
 	COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_tokens), 0),
 	COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(routing_tokens), 0),
-	CASE WHEN MAX(cost_unknown) = 1 OR COUNT(cost) = 0 THEN NULL ELSE SUM(cost) END,
-	COALESCE(MAX(currency), ''), COALESCE(MAX(created_at), 0)`
+	CASE WHEN COUNT(DISTINCT NULLIF(currency, '')) > 1 THEN NULL ELSE SUM(cost) END,
+	COALESCE(MAX(currency), ''), COALESCE(MAX(cost_unknown), 0), COALESCE(MAX(created_at), 0)`
 
 func scanTotals(row interface{ Scan(...any) error }, key *string) (Totals, error) {
 	var t Totals
 	var cost sql.NullFloat64
 	dest := []any{&t.Requests, &t.Errors, &t.PromptTokens, &t.CachedTokens, &t.CompletionTokens,
-		&t.RoutingTokens, &cost, &t.Currency, &t.LastAt}
+		&t.RoutingTokens, &cost, &t.Currency, &t.CostIncomplete, &t.LastAt}
 	if key != nil {
 		dest = append([]any{key}, dest...)
 	}
@@ -82,12 +82,14 @@ func scanTotals(row interface{ Scan(...any) error }, key *string) (Totals, error
 
 // Summary is the usage view for one person or everyone.
 type Summary struct {
-	Days    int      `json:"days"`
-	Totals  Totals   `json:"totals"`
-	ByDay   []Totals `json:"by_day"`
-	ByRoute []Totals `json:"by_route"`
-	ByModel []Totals `json:"by_model"`
-	ByTier  []Totals `json:"by_tier"`
+	Days     int            `json:"days"`
+	Totals   Totals         `json:"totals"`
+	ByDay    []Totals       `json:"by_day"`
+	ByRoute  []Totals       `json:"by_route"`
+	ByModel  []Totals       `json:"by_model"`
+	ByTier   []Totals       `json:"by_tier"`
+	ByTarget []TargetUsage  `json:"by_target"`
+	Costs    []CurrencyCost `json:"costs"`
 	// Tokens served by the weak tier on routes that have one: traffic kept off the
 	// strong model.
 	KeptOffStrong int64 `json:"kept_off_strong"`
@@ -97,7 +99,7 @@ type Summary struct {
 func (q *Ledger) Summarize(ctx context.Context, f Filter) (*Summary, error) {
 	where, args := f.where()
 	s := &Summary{Days: f.days()}
-	row := q.db.QueryRowContext(ctx, `SELECT `+totalsColumns+` FROM usage_events`+where, args...)
+	row := q.db.QueryRowContext(ctx, `SELECT `+totalsColumns+` FROM usage_requests`+where, args...)
 	var err error
 	if s.Totals, err = scanTotals(row, nil); err != nil {
 		return nil, err
@@ -108,7 +110,7 @@ func (q *Ledger) Summarize(ctx context.Context, f Filter) (*Summary, error) {
 	if s.ByRoute, err = q.grouped(ctx, `route`, where, args, "2 DESC"); err != nil {
 		return nil, err
 	}
-	if s.ByModel, err = q.grouped(ctx, `model`, where, args, "2 DESC"); err != nil {
+	if s.ByModel, err = q.grouped(ctx, `COALESCE(model, '')`, where, args, "2 DESC"); err != nil {
 		return nil, err
 	}
 	if s.ByTier, err = q.grouped(ctx, `tier`, where+" AND tier != ''", args, "1"); err != nil {
@@ -116,12 +118,76 @@ func (q *Ledger) Summarize(ctx context.Context, f Filter) (*Summary, error) {
 	}
 	err = q.db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(COALESCE(prompt_tokens,0) + COALESCE(completion_tokens,0)), 0)
-		 FROM usage_events`+where+` AND tier = 'weak'`, args...).Scan(&s.KeptOffStrong)
+		 FROM usage_requests`+where+` AND tier = 'weak'`, args...).Scan(&s.KeptOffStrong)
 	if err != nil {
+		return nil, err
+	}
+	if s.ByTarget, err = q.byTarget(ctx, where, args); err != nil {
+		return nil, err
+	}
+	if s.Costs, err = q.currencyCosts(ctx, where, args); err != nil {
 		return nil, err
 	}
 	s.ByDay = fillDays(s.ByDay, s.Days)
 	return s, nil
+}
+
+type TargetUsage struct {
+	Target           string `json:"target"`
+	Attempts         int64  `json:"attempts"`
+	Served           int64  `json:"served"`
+	Failed           int64  `json:"failed"`
+	PromptTokens     *int64 `json:"prompt_tokens"`
+	CompletionTokens *int64 `json:"completion_tokens"`
+}
+
+func (q *Ledger) byTarget(ctx context.Context, where string, args []any) ([]TargetUsage, error) {
+	rows, err := q.db.QueryContext(ctx, `
+		SELECT a.target, COUNT(*), SUM(a.served), SUM(a.outcome NOT IN ('success', 'incomplete')),
+		       SUM(a.prompt_tokens), SUM(a.completion_tokens)
+		FROM usage_attempts a
+		JOIN (SELECT request_id FROM usage_requests`+where+`) r USING (request_id)
+		GROUP BY a.target ORDER BY 2 DESC, a.target LIMIT 500`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TargetUsage{}
+	for rows.Next() {
+		var row TargetUsage
+		if err := rows.Scan(&row.Target, &row.Attempts, &row.Served, &row.Failed,
+			&row.PromptTokens, &row.CompletionTokens); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+type CurrencyCost struct {
+	Currency string  `json:"currency"`
+	Cost     float64 `json:"cost"`
+}
+
+func (q *Ledger) currencyCosts(ctx context.Context, where string, args []any) ([]CurrencyCost, error) {
+	rows, err := q.db.QueryContext(ctx, `
+		SELECT c.currency, SUM(c.cost)
+		FROM usage_request_costs c
+		JOIN (SELECT request_id FROM usage_requests`+where+`) r USING (request_id)
+		GROUP BY c.currency ORDER BY c.currency`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CurrencyCost{}
+	for rows.Next() {
+		var row CurrencyCost
+		if err := rows.Scan(&row.Currency, &row.Cost); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
 }
 
 // ByUser returns one row per person (admin view).
@@ -138,7 +204,7 @@ func (q *Ledger) ByToken(ctx context.Context, f Filter) ([]Totals, error) {
 
 func (q *Ledger) grouped(ctx context.Context, key, where string, args []any, order string) ([]Totals, error) {
 	rows, err := q.db.QueryContext(ctx,
-		`SELECT `+key+`, `+totalsColumns+` FROM usage_events`+where+` GROUP BY 1 ORDER BY `+order+` LIMIT 500`, args...)
+		`SELECT `+key+`, `+totalsColumns+` FROM usage_requests`+where+` GROUP BY 1 ORDER BY `+order+` LIMIT 500`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +256,7 @@ type Request struct {
 	Error            string   `json:"error,omitempty"`
 	Cost             *float64 `json:"cost"`
 	Currency         string   `json:"currency,omitempty"`
+	CostIncomplete   bool     `json:"cost_incomplete"`
 }
 
 // Recent lists the latest requests matching the filter; errorsOnly keeps failures.
@@ -199,10 +266,10 @@ func (q *Ledger) Recent(ctx context.Context, f Filter, errorsOnly bool, limit in
 		where += " AND status >= 400"
 	}
 	rows, err := q.db.QueryContext(ctx,
-		`SELECT request_id, created_at, user_name, token_name, route, model, tier, prompt_tokens,
+		`SELECT request_id, created_at, user_name, token_name, route, COALESCE(model, ''), COALESCE(tier, ''), prompt_tokens,
 		   completion_tokens, latency_ms, status, error,
-		   CASE WHEN cost_unknown = 1 THEN NULL ELSE cost END, currency
-		 FROM usage_events`+where+` ORDER BY created_at DESC, id DESC LIMIT ?`, append(args, limit)...)
+		   cost, currency, cost_unknown
+		 FROM usage_requests`+where+` ORDER BY created_at DESC, id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +280,7 @@ func (q *Ledger) Recent(ctx context.Context, f Filter, errorsOnly bool, limit in
 		var prompt, completion, latency, status sql.NullInt64
 		var cost sql.NullFloat64
 		if err := rows.Scan(&r.RequestID, &r.CreatedAt, &r.UserName, &r.TokenName, &r.Route, &r.Model,
-			&r.Tier, &prompt, &completion, &latency, &status, &r.Error, &cost, &r.Currency); err != nil {
+			&r.Tier, &prompt, &completion, &latency, &status, &r.Error, &cost, &r.Currency, &r.CostIncomplete); err != nil {
 			return nil, err
 		}
 		r.PromptTokens, r.CompletionTokens = ptr(prompt), ptr(completion)
@@ -240,7 +307,7 @@ func (q *Ledger) Monthly(ctx context.Context, userName string) ([]Totals, error)
 		   UNION ALL
 		   SELECT strftime('%Y-%m', created_at, 'unixepoch'), COUNT(*), SUM(status >= 400),
 		          COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_tokens), 0),
-		          COALESCE(SUM(completion_tokens), 0) FROM usage_events`+where+` GROUP BY 1
+		          COALESCE(SUM(completion_tokens), 0) FROM usage_requests`+where+` GROUP BY 1
 		 ) GROUP BY month ORDER BY month DESC LIMIT 36`, args...)
 	if err != nil {
 		return nil, err

@@ -28,7 +28,6 @@ const (
 	KeyDeleted         = "key.deleted"
 	ConfigApplied      = "config.applied"
 	ConfigRolledBack   = "config.rolled_back"
-	SwitchyardRestart  = "switchyard.restarted"
 	StatsReset         = "switchyard.stats_reset"
 	PriceSet           = "price.set"
 	PriceDeleted       = "price.deleted"

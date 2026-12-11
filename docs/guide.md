@@ -11,16 +11,15 @@ YardMaster has two roles:
 
 ## Set up the router
 
-**Setup** is a four-step wizard: providers, models, routes, then review and apply. If you'd rather
-write TOML, use the **Edit TOML** tab. **History** keeps the last few configs you applied, so you
-can go back to one.
+**Setup** has four steps. Configure providers, models, and routes, then review and apply.
+**History** shows recent applied deployments.
 
 ### Providers
 
 A provider is an API endpoint plus its key: OpenAI, Anthropic, an OpenAI-compatible service, or
-a model you host yourself (vLLM, for example). Paste the base URL and the wizard suggests a name
-and the name of the key. Keys are stored encrypted and never shown again. A key set as an
-environment variable appears read-only. Each provider has its own timeout.
+a model you host yourself. Changing the base URL, format, or authentication mode clears the
+selected key. For key auth, enter a new key or explicitly select an existing name. Environment
+keys can be selected and are read-only. Each provider has its own timeout.
 
 ![Providers step](images/setup-providers.png)
 
@@ -64,14 +63,14 @@ decides in about a tenth of a second. It can't answer requests itself.
    it in the Playground.
 
 YardMaster connects Jev to the router through a small built-in adapter; see
-[architecture](architecture.md#jev-judge-adapter). Prompts sent to the judge go to TypeSafe, as
+[architecture](architecture.md#request-paths). Prompts sent to the judge go to TypeSafe, as
 they would to any other judge's provider.
 
 ### Apply
 
-**Review & apply** checks the config with Switchyard itself and shows what changed. Applying
-restarts the router gracefully: requests already in flight get time to finish. If the router
-doesn't come back up healthy, YardMaster puts the previous config back automatically.
+**Review & apply** validates the deployment and shows the diff. A successful apply publishes
+the deployment and resolved keys together. Requests already in flight keep their original
+deployment and key snapshot.
 
 ### Prices
 
@@ -125,8 +124,7 @@ judge itself used, and lists the requests.
 
 ![Usage for one person](images/usage-one-user.png)
 
-**Router health** shows the Switchyard process and its own per-model counters, and the last lines
-of its log. You can restart the router or reset the counters from here.
+**Router health** shows deployment status, the Switchyard build, and provider attempts by target.
 
 ![Router health](images/router-health.png)
 

@@ -12,11 +12,11 @@ import (
 func clearEnv(t *testing.T) {
 	for _, name := range []string{
 		"YARDMASTER_DATA", "YARDMASTER_ADMIN_PASSWORD", "YARDMASTER_SECRET_KEY", "YARDMASTER_PUBLIC_HOST",
-		"YARDMASTER_TLS", "YARDMASTER_AUTH", "YARDMASTER_SWITCHYARD_BIN", "YARDMASTER_SWITCHYARD_VERSION",
+		"YARDMASTER_TLS", "YARDMASTER_AUTH",
 		"YARDMASTER_PROXY_SECRET", "YARDMASTER_PROXY_USER_HEADER", "YARDMASTER_PROXY_ROLE_HEADER",
 		"YARDMASTER_PROXY_ADMIN_ROLES", "YARDMASTER_PROXY_ADDRESSES", "YARDMASTER_HTTP_PORT",
-		"YARDMASTER_HTTPS_PORT", "YARDMASTER_SWITCHYARD_PORT", "YARDMASTER_USAGE_RETENTION_DAYS",
-		"YARDMASTER_AUDIT_RETENTION_DAYS", "YARDMASTER_SHUTDOWN_TIMEOUT", "YARDMASTER_JUDGE_PORT",
+		"YARDMASTER_HTTPS_PORT", "YARDMASTER_USAGE_RETENTION_DAYS",
+		"YARDMASTER_AUDIT_RETENTION_DAYS", "YARDMASTER_SHUTDOWN_TIMEOUT",
 		"YARDMASTER_TYPESAFE_URL",
 	} {
 		t.Setenv(name, "")
@@ -29,7 +29,7 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.DataDir != "/data" || s.HTTPPort != 8080 || s.HTTPSPort != 8443 || s.SwitchyardPort != 4000 || s.JudgePort != 4001 {
+	if s.DataDir != "/data" || s.HTTPPort != 8080 || s.HTTPSPort != 8443 {
 		t.Errorf("paths and ports: %+v", s)
 	}
 	if s.Auth != AuthBuiltin || s.TLS != TLSAuto || s.ShutdownTimeout != 30*time.Second {
@@ -42,8 +42,8 @@ func TestDefaults(t *testing.T) {
 		len(s.Proxy.AdminRoles) != 1 || s.Proxy.AdminRoles[0] != "admin" {
 		t.Errorf("proxy: %+v", s.Proxy)
 	}
-	if s.ConfigPath() != "/data/switchyard/config.toml" || s.DBPath() != "/data/yardmaster.db" {
-		t.Errorf("derived paths: %s, %s", s.ConfigPath(), s.DBPath())
+	if s.ConfigDir() != "/data/config" || s.DBPath() != "/data/yardmaster.db" {
+		t.Errorf("derived paths: %s, %s", s.ConfigDir(), s.DBPath())
 	}
 }
 

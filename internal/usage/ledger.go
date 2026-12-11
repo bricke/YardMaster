@@ -1,11 +1,4 @@
-// Package usage keeps the usage ledger: one row per request, built from
-// two sources that share a request ID:
-//
-//   - the gateway, which knows who sent the request, how long it took and its status;
-//   - Switchyard's routing log, which knows the served model and the tokens.
-//
-// Each source fills in its own columns, in whichever order they arrive. Rows are written
-// by one background goroutine, so accounting never slows down or breaks a response.
+// Package usage stores per-request and per-attempt usage without request content.
 package usage
 
 import (
@@ -13,7 +6,6 @@ import (
 	"log/slog"
 	"time"
 
-	"yardmaster/internal/deploy"
 	"yardmaster/internal/store"
 )
 
@@ -31,33 +23,10 @@ type GatewayEvent struct {
 	Error     string
 }
 
-// Record is one line of Switchyard's routing log (--routing-log-file). Field names follow
-// switchyard-server v0.3.0's routing_log.rs.
-type Record struct {
-	TS                  string `json:"ts"`
-	RouteID             string `json:"route_id"`
-	Algorithm           string `json:"algorithm"`
-	Origin              string `json:"origin"`
-	TrialID             string `json:"trial_id"`
-	SessionID           string `json:"session_id"`
-	Model               string `json:"model"`
-	Tier                string `json:"tier"`
-	PromptTokens        int64  `json:"prompt_tokens"`
-	CachedTokens        int64  `json:"cached_tokens"`
-	CacheCreationTokens int64  `json:"cache_creation_tokens"`
-	CompletionTokens    int64  `json:"completion_tokens"`
-	ReasoningTokens     int64  `json:"reasoning_tokens"`
-}
-
-// classifierTier is the tier switchyard-server writes for classifier and judge calls
-// made while routing. Their tokens count toward the request but aren't the answer.
-const classifierTier = "classifier"
-
 // Ledger writes usage rows.
 type Ledger struct {
 	db     *store.DB
 	prices *Prices
-	config func() *deploy.Parsed
 	queue  chan func(context.Context)
 	// Users deleted recently, by ID, so requests they started before the deletion and
 	// that finish after it are filed under their label too. Only the writer touches it.
@@ -72,8 +41,8 @@ type deletion struct {
 // keepDeleted is how long a deletion is remembered: longer than any request runs.
 const keepDeleted = time.Hour
 
-func NewLedger(db *store.DB, prices *Prices, config func() *deploy.Parsed) *Ledger {
-	return &Ledger{db: db, prices: prices, config: config, queue: make(chan func(context.Context), 4096),
+func NewLedger(db *store.DB, prices *Prices) *Ledger {
+	return &Ledger{db: db, prices: prices, queue: make(chan func(context.Context), 4096),
 		deleted: map[int64]deletion{}}
 }
 
@@ -106,97 +75,105 @@ func (l *Ledger) enqueue(job func(context.Context)) {
 	}
 }
 
-// AddGateway queues the gateway's side of a request.
-func (l *Ledger) AddGateway(e GatewayEvent) {
+// AddGateway queues one request and all its provider attempts for atomic storage.
+func (l *Ledger) AddGateway(e GatewayEvent, attempts ...Attempt) {
 	l.enqueue(func(ctx context.Context) {
-		var userID, tokenID any
-		if e.UserID != 0 {
-			userID = e.UserID
-		}
-		if e.TokenID != 0 {
-			tokenID = e.TokenID
-		}
-		// A request started before its user was deleted is theirs, not a later user's who
-		// was given the same name or ID.
 		if d, ok := l.deleted[e.UserID]; ok && e.At.Before(d.at) {
 			e.UserName = d.label
 		}
-		_, err := l.db.ExecContext(ctx,
-			`INSERT INTO usage_events (request_id, created_at, user_id, user_name, token_id, token_name,
-			   route, status, latency_ms, error)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(request_id) DO UPDATE SET
-			   created_at = excluded.created_at, user_id = excluded.user_id, user_name = excluded.user_name,
-			   token_id = excluded.token_id, token_name = excluded.token_name,
-			   route = CASE WHEN excluded.route != '' THEN excluded.route ELSE usage_events.route END,
-			   status = excluded.status, latency_ms = excluded.latency_ms, error = excluded.error`,
-			e.RequestID, e.At.Unix(), userID, e.UserName, tokenID, e.TokenName,
-			e.Route, e.Status, e.LatencyMS, e.Error)
-		if err != nil {
-			slog.Error("writing usage row", "err", err)
+		if err := l.write(ctx, e, attempts); err != nil {
+			slog.Error("writing request accounting", "err", err)
 		}
 	})
 }
 
-// AddRecord queues one routing-log record. requestID is the record's trial ID when the
-// gateway set one, or a stable ID derived from the record's position in the log.
-func (l *Ledger) AddRecord(requestID string, r Record) {
-	l.enqueue(func(ctx context.Context) { l.writeRecord(ctx, requestID, r) })
-}
-
-// addCost ends the upsert of a routing record: it adds the record's cost to its request's
-// row. A record without a price marks the row's cost unknown, so it never looks free.
-const addCost = `
-	cost = CASE WHEN excluded.cost IS NULL THEN usage_events.cost
-	            ELSE COALESCE(usage_events.cost, 0) + excluded.cost END,
-	cost_unknown = usage_events.cost_unknown OR excluded.cost_unknown,
-	currency = CASE WHEN excluded.currency != '' THEN excluded.currency ELSE usage_events.currency END`
-
-func (l *Ledger) writeRecord(ctx context.Context, requestID string, r Record) {
-	at := time.Now()
-	if t, err := time.Parse(time.RFC3339Nano, r.TS); err == nil {
-		at = t
-	}
-	target, tier := l.config().Resolve(r.RouteID, r.Model)
-	cost, known, currency := l.prices.Cost(target, r)
-	var costV any
-	if known {
-		costV = cost
-	}
-	unknown := !known
-
-	var err error
-	if r.Tier == classifierTier {
-		// Routing overhead: add the tokens (and cost) to the request's row.
-		_, err = l.db.ExecContext(ctx,
-			`INSERT INTO usage_events (request_id, created_at, user_name, route, routing_tokens, cost, cost_unknown, currency)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(request_id) DO UPDATE SET
-			   routing_tokens = COALESCE(usage_events.routing_tokens, 0) + excluded.routing_tokens,
-			 `+addCost,
-			requestID, at.Unix(), r.Origin, r.RouteID, r.PromptTokens+r.CompletionTokens,
-			costV, unknown, currency)
-	} else {
-		_, err = l.db.ExecContext(ctx,
-			`INSERT INTO usage_events (request_id, created_at, user_name, route, model, target, tier,
-			   prompt_tokens, cached_tokens, cache_creation_tokens, completion_tokens, reasoning_tokens,
-			   cost, cost_unknown, currency)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(request_id) DO UPDATE SET
-			   user_name = CASE WHEN usage_events.user_name != '' THEN usage_events.user_name ELSE excluded.user_name END,
-			   route = CASE WHEN usage_events.route != '' THEN usage_events.route ELSE excluded.route END,
-			   model = excluded.model, target = excluded.target, tier = excluded.tier,
-			   prompt_tokens = excluded.prompt_tokens, cached_tokens = excluded.cached_tokens,
-			   cache_creation_tokens = excluded.cache_creation_tokens,
-			   completion_tokens = excluded.completion_tokens, reasoning_tokens = excluded.reasoning_tokens,
-			 `+addCost,
-			requestID, at.Unix(), r.Origin, r.RouteID, r.Model, target, tier,
-			r.PromptTokens, r.CachedTokens, r.CacheCreationTokens, r.CompletionTokens, r.ReasoningTokens,
-			costV, unknown, currency)
-	}
+func (l *Ledger) write(ctx context.Context, e GatewayEvent, attempts []Attempt) error {
+	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
-		slog.Error("writing usage row", "err", err)
+		return err
 	}
+	defer tx.Rollback()
+	type pricedAttempt struct {
+		cost     any
+		currency string
+		state    string
+	}
+	priced := make([]pricedAttempt, len(attempts))
+	costs := map[string]float64{}
+	var served Attempt
+	var routingTokens *int64
+	incomplete := false
+	for i, attempt := range attempts {
+		if attempt.Served {
+			served = attempt
+		}
+		if attempt.Purpose == "judge" && (attempt.Tokens.Prompt != nil || attempt.Tokens.Completion != nil) {
+			total := quantity(routingTokens) + quantity(attempt.Tokens.Prompt) + quantity(attempt.Tokens.Completion)
+			routingTokens = &total
+		}
+		cost, known, currency := l.prices.Cost(attempt.Target, attempt.Tokens)
+		state := "unknown"
+		var amount any
+		if known {
+			costs[currency] += cost
+			amount = cost
+			state = "partial"
+			if attempt.Usage == "final" {
+				state = "complete"
+			}
+		}
+		incomplete = incomplete || state != "complete"
+		priced[i] = pricedAttempt{cost: amount, currency: currency, state: state}
+	}
+	var comparableCost any
+	var currency string
+	if len(costs) == 1 {
+		for key, amount := range costs {
+			comparableCost, currency = amount, key
+		}
+	} else if len(attempts) == 0 {
+		comparableCost = float64(0)
+	}
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO usage_requests (request_id, created_at, user_id, user_name, token_id, token_name,
+			route, status, latency_ms, error, target, model, tier, prompt_tokens, cached_tokens,
+			cache_creation_tokens, completion_tokens, reasoning_tokens, routing_tokens, cost, cost_unknown, currency)
+		VALUES (?, ?, NULLIF(?, 0), ?, NULLIF(?, 0), ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''),
+			NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(request_id) DO NOTHING`,
+		e.RequestID, e.At.Unix(), e.UserID, e.UserName, e.TokenID, e.TokenName, e.Route, e.Status,
+		e.LatencyMS, e.Error, served.Target, served.Model, served.Tier, served.Tokens.Prompt, served.Tokens.Cached,
+		served.Tokens.CacheCreation, served.Tokens.Completion, served.Tokens.Reasoning, routingTokens,
+		comparableCost, incomplete, currency)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil || rows == 0 {
+		return err
+	}
+	for i, attempt := range attempts {
+		price := priced[i]
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO usage_attempts (request_id, seq, target, model, purpose, provider_status, outcome, disposition,
+				served, prompt_tokens, cached_tokens, cache_creation_tokens, completion_tokens, reasoning_tokens,
+				usage_state, cost, cost_state, currency)
+			VALUES (?, ?, ?, ?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			e.RequestID, attempt.Seq, attempt.Target, attempt.Model, attempt.Purpose, attempt.Status,
+			attempt.Outcome, attempt.Disposition, attempt.Served, attempt.Tokens.Prompt, attempt.Tokens.Cached,
+			attempt.Tokens.CacheCreation, attempt.Tokens.Completion, attempt.Tokens.Reasoning, attempt.Usage,
+			price.cost, price.state, price.currency); err != nil {
+			return err
+		}
+	}
+	for currency, amount := range costs {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO usage_request_costs (request_id, currency, cost) VALUES (?, ?, ?)`,
+			e.RequestID, currency, amount); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // RelabelUser moves the usage of a user deleted at the given time, per-request rows and
@@ -225,7 +202,7 @@ func (l *Ledger) relabel(ctx context.Context, name, label string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, table := range []string{"usage_events", "usage_monthly"} {
+	for _, table := range []string{"usage_requests", "usage_monthly"} {
 		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET user_name = ? WHERE user_name = ?`, label, name); err != nil {
 			return err
 		}
@@ -248,7 +225,7 @@ func (l *Ledger) Prune(ctx context.Context, days int) error {
 		        SUM(status >= 400), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_tokens), 0),
 		        COALESCE(SUM(completion_tokens), 0),
 		        CASE WHEN MAX(cost_unknown) = 1 THEN NULL ELSE SUM(cost) END
-		 FROM usage_events WHERE created_at < ? GROUP BY 1, 2
+		 FROM usage_requests WHERE created_at < ? GROUP BY 1, 2
 		 ON CONFLICT(month, user_name) DO UPDATE SET
 		   requests = requests + excluded.requests, errors = errors + excluded.errors,
 		   prompt_tokens = prompt_tokens + excluded.prompt_tokens,
@@ -259,7 +236,34 @@ func (l *Ledger) Prune(ctx context.Context, days int) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM usage_events WHERE created_at < ?`, cutoff); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO usage_monthly_targets
+		SELECT strftime('%Y-%m', r.created_at, 'unixepoch'), a.target, COUNT(*), SUM(a.served),
+		       SUM(a.prompt_tokens), SUM(a.completion_tokens)
+		FROM usage_attempts a JOIN usage_requests r USING (request_id) WHERE r.created_at < ? GROUP BY 1, 2
+		ON CONFLICT(month, target) DO UPDATE SET
+		   attempts = attempts + excluded.attempts, served = served + excluded.served,
+		   prompt_tokens = COALESCE(prompt_tokens + excluded.prompt_tokens, prompt_tokens, excluded.prompt_tokens),
+		   completion_tokens = COALESCE(completion_tokens + excluded.completion_tokens, completion_tokens, excluded.completion_tokens)`, cutoff); err != nil {
+		return err
+	}
+	for _, dimension := range []struct{ label, currency, cost, missing, join string }{
+		{"r.user_name", "COALESCE(c.currency, '')", "c.cost", "r.cost_unknown", "LEFT JOIN usage_request_costs c USING (request_id)"},
+		{"c.target", "c.currency", "c.cost", "c.cost_state != 'complete'", "JOIN usage_attempts c USING (request_id)"},
+	} {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO usage_monthly_costs
+			SELECT strftime('%Y-%m', r.created_at, 'unixepoch'), ?, `+dimension.label+`, `+dimension.currency+`,
+			       SUM(`+dimension.cost+`), MAX(`+dimension.missing+`)
+			FROM usage_requests r `+dimension.join+` WHERE r.created_at < ? GROUP BY 1, 2, 3, 4
+			ON CONFLICT(month, dimension, label, currency) DO UPDATE SET
+			   cost = COALESCE(cost + excluded.cost, cost, excluded.cost),
+			   incomplete = incomplete OR excluded.incomplete`, dimension.label, cutoff)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM usage_requests WHERE created_at < ?`, cutoff); err != nil {
 		return err
 	}
 	return tx.Commit()

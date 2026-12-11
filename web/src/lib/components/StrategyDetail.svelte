@@ -45,9 +45,6 @@
     <ul>{#each judgeAdvice as a}<li>{a}</li>{/each}</ul>
   {/if}
 
-  {#if !strategy.wizard}
-    <p class="muted small">Not in the setup wizard yet: configure it under Setup → Edit TOML (see Switchyard’s TOML schema).</p>
-  {/if}
 </div>
 
 <style>
@@ -62,5 +59,4 @@
   ul { margin: 0; padding-left: 18px; }
   li { margin-bottom: 4px; }
   td.name { font-weight: 600; white-space: nowrap; vertical-align: top; width: 1%; }
-  .small { margin-top: 12px; }
 </style>

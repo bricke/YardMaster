@@ -1,5 +1,5 @@
 <script>
-  // Ask the router which model it would pick for a message (POST /v1/decision), without
+  // Ask the router which model it would pick for a message, without
   // the answer call. Classifier and judge calls still run and cost tokens.
   import PageHeader from '../../lib/components/PageHeader.svelte'
   import Card from '../../lib/components/Card.svelte'
@@ -36,8 +36,8 @@
   }
 
   const decision = $derived(result?.result)
-  const selected = $derived(decision?.selected ?? decision?.target ?? decision?.selected_target)
-  const fallbacks = $derived(decision?.fallbacks ?? decision?.fallback_targets ?? [])
+  const selected = $derived(decision?.selected_model_ids?.[0])
+  const fallbacks = $derived(decision?.selected_model_ids?.slice(1) ?? [])
 </script>
 
 <PageHeader title="Playground" subtitle="See which model a route picks for a message, without generating an answer." />
@@ -61,10 +61,10 @@
         <ErrorBox error={decision?.error?.message ?? 'The router refused the request.'} />
       {:else}
         {#if selected}
-          <p>Selected: <strong><code>{selected.model ?? selected.id ?? JSON.stringify(selected)}</code></strong></p>
+          <p>Selected: <strong><code>{selected}</code></strong></p>
         {/if}
         {#if fallbacks.length}
-          <p>Fallbacks, in order: {#each fallbacks as f, i}<code>{f.model ?? f.id ?? JSON.stringify(f)}</code>{i < fallbacks.length - 1 ? ' → ' : ''}{/each}</p>
+          <p>Fallbacks, in order: {#each fallbacks as f, i}<code>{f}</code>{i < fallbacks.length - 1 ? ' → ' : ''}{/each}</p>
         {/if}
       {/if}
       <details open={!selected}>

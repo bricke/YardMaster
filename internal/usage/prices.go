@@ -100,21 +100,22 @@ func (p *Prices) Delete(ctx context.Context, target string) error {
 	return p.reload(ctx)
 }
 
-// Cost prices one routing record. known is false when the target has no price.
+// Cost prices one provider attempt. known is false when the target has no price.
 //
 // Switchyard's prompt_tokens include cached and cache-creation tokens, so those are
 // priced at their own rates and the rest at the input rate.
-func (p *Prices) Cost(target string, r Record) (cost float64, known bool, currency string) {
+func (p *Prices) Cost(target string, r Tokens) (cost float64, known bool, currency string) {
 	p.mu.RLock()
 	pr, ok := p.m[target]
 	p.mu.RUnlock()
-	if !ok || target == "" {
+	if !ok || target == "" || (r.Prompt == nil && r.Completion == nil) {
 		return 0, false, ""
 	}
-	fresh := max(r.PromptTokens-r.CachedTokens-r.CacheCreationTokens, 0)
+	cached, cacheWrite := quantity(r.Cached), quantity(r.CacheCreation)
+	fresh := max(quantity(r.Prompt)-cached-cacheWrite, 0)
 	cost = (float64(fresh)*pr.Input +
-		float64(r.CachedTokens)*pr.Cached +
-		float64(r.CacheCreationTokens)*pr.CacheWrite +
-		float64(r.CompletionTokens)*pr.Output) / 1e6
+		float64(cached)*pr.Cached +
+		float64(cacheWrite)*pr.CacheWrite +
+		float64(quantity(r.Completion))*pr.Output) / 1e6
 	return cost, true, pr.Currency
 }
