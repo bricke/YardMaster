@@ -212,6 +212,8 @@ func classify(format string, status int, body []byte, retryAfter string) *Failur
 		err.Message = http.StatusText(status)
 		if envelope.Error.Message != "" {
 			err.Message = envelope.Error.Message
+		} else if message := topLevelMessage(body); message != "" {
+			err.Message = message
 		}
 	}
 	if status == 400 || status == 422 {
@@ -229,6 +231,31 @@ func classify(format string, status int, body []byte, retryAfter string) *Failur
 	}
 	err.RetryAfter = retryAfter
 	return err
+}
+
+// topLevelMessage reads the reason from error bodies that don't use the OpenAI
+// envelope: Mistral's top-level message, FastAPI's detail, or a bare error string.
+func topLevelMessage(body []byte) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return ""
+	}
+	for _, name := range []string{"message", "detail", "error"} {
+		raw := fields[name]
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			text = strings.TrimSpace(text)
+		} else if len(raw) != 0 && string(raw) != "null" && name != "error" {
+			text = string(raw)
+		}
+		if text != "" {
+			if len(text) > 1000 {
+				text = strings.ToValidUTF8(text[:1000], "") + "…"
+			}
+			return text
+		}
+	}
+	return ""
 }
 
 func contextOverflow(format, kind, message string) bool {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	switchyard "github.com/NVIDIA-NeMo/Switchyard/bindings/go"
 
@@ -164,6 +165,26 @@ func TestClassifyProviderFailure(t *testing.T) {
 	}
 	if classify(switchyard.FormatOpenAIChat, 200, []byte(`{"choices":[]}`), "") != nil {
 		t.Fatal("successful body was rejected")
+	}
+}
+
+func TestClassifyKeepsNonEnvelopeMessages(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"object":"error","message":"Extra inputs are not permitted","type":"invalid_request_message_error","param":null,"code":null}`: "Extra inputs are not permitted",
+		`{"object":"error","message":{"detail":[{"loc":["body","x"]}]},"code":null}`:                                                    `{"detail":[{"loc":["body","x"]}]}`,
+		`{"detail":"Model not found"}`:                                  "Model not found",
+		`{"error":"bad model"}`:                                         "bad model",
+		`{"error":{"message":"from the envelope"},"message":"ignored"}`: "from the envelope",
+		`{"detail":null}`:                                               "Unprocessable Entity",
+		`not json`:                                                      "Unprocessable Entity",
+	} {
+		if got := classify(switchyard.FormatOpenAIChat, 422, []byte(body), ""); got == nil || got.Message != want {
+			t.Errorf("%s: message %v, want %q", body, got, want)
+		}
+	}
+	long := `{"message":"` + strings.Repeat("é", 600) + `"}`
+	if got := classify(switchyard.FormatOpenAIChat, 422, []byte(long), ""); !utf8.ValidString(got.Message) || len(got.Message) > 1004 {
+		t.Errorf("long message was not truncated cleanly: %d bytes", len(got.Message))
 	}
 }
 
