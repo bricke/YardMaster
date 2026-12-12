@@ -1,10 +1,10 @@
-// Command yardmaster runs YardMaster: the web UI, its API, the /v1 gateway, and the
-// switchyard-server it supervises. See docs/architecture.md.
+// Command yardmaster runs the web UI, API and SDK-backed gateway.
 //
 // Subcommands:
 //
 //	serve           run YardMaster (the default)
 //	reset-password  set a new admin password (run with docker exec)
+//	selftest        exercise the embedded Switchyard guest
 //	healthcheck     exit 0 if YardMaster answers on its HTTP port (for Docker)
 package main
 
@@ -29,19 +29,18 @@ import (
 
 	"yardmaster/internal/audit"
 	"yardmaster/internal/auth"
-	"yardmaster/internal/deploy"
 	"yardmaster/internal/httpapi"
-	"yardmaster/internal/jev"
 	"yardmaster/internal/metrics"
+	"yardmaster/internal/routing"
 	"yardmaster/internal/secrets"
 	"yardmaster/internal/settings"
 	"yardmaster/internal/store"
-	"yardmaster/internal/supervisor"
 	"yardmaster/internal/tlsca"
 	"yardmaster/internal/usage"
 )
 
 var version = "dev"
+var switchyardVersion = "dev"
 
 func main() {
 	cmd := "serve"
@@ -56,10 +55,14 @@ func main() {
 		err = resetPassword()
 	case "healthcheck":
 		err = healthcheck()
+	case "selftest":
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err = routing.SelfTest(ctx)
+		cancel()
 	case "version", "--version":
-		fmt.Println("yardmaster", version)
+		fmt.Println("yardmaster", version, "switchyard", switchyardVersion)
 	default:
-		err = fmt.Errorf("unknown command %q (want serve, reset-password or healthcheck)", cmd)
+		err = fmt.Errorf("unknown command %q (want serve, reset-password, healthcheck, selftest or version)", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "yardmaster:", err)
@@ -76,7 +79,8 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	for _, dir := range []string{cfg.DataDir, cfg.SwitchyardDir()} {
+	cfg.SwitchyardVersion = switchyardVersion
+	for _, dir := range []string{cfg.DataDir, cfg.ConfigDir()} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("creating %s: %w (is /data writable by UID %d?)", dir, err, os.Getuid())
 		}
@@ -103,33 +107,24 @@ func serve() error {
 		return err
 	}
 
-	// The supervisor needs the ingester (to rotate the routing log while Switchyard is
-	// stopped), which needs the ledger, which needs the applied config: wire them in order.
-	var applier *deploy.Applier
+	router, err := routing.OpenRegistry(cfg.ConfigDir(), keys, cfg.TypeSafeURL)
+	if err != nil {
+		if router == nil {
+			return err
+		}
+		slog.Warn("router is unconfigured", "error", err)
+	}
+	defer router.Close()
 	prices, err := usage.NewPrices(ctx, db)
 	if err != nil {
 		return err
 	}
-	ledger := usage.NewLedger(db, prices, func() *deploy.Parsed { return applier.Parsed() })
-	ingester := usage.NewIngester(cfg.RoutingLogPath(), db, ledger)
-	sup := supervisor.New(supervisor.Options{
-		Bin:             cfg.SwitchyardBin,
-		ConfigPath:      cfg.ConfigPath(),
-		RoutingLogPath:  cfg.RoutingLogPath(),
-		Port:            cfg.SwitchyardPort,
-		ShutdownTimeout: cfg.ShutdownTimeout,
-		Env:             switchyardEnv(keys),
-		BeforeStart:     func() { ingester.RotateIfLarge(context.WithoutCancel(ctx)) },
-	})
-	applier, err = deploy.NewApplier(db, sup, keys, cfg.ConfigPath(), cfg.HistoryDir())
-	if err != nil {
-		return err
-	}
-	scraper := metrics.NewScraper(sup.URL())
+	ledger := usage.NewLedger(db, prices)
+	sampler := metrics.NewSampler()
 
 	srv := httpapi.New(httpapi.Deps{
 		Settings: cfg, Version: version, DB: db, Auth: authSvc, Audit: auditLog, Keys: keys,
-		Sup: sup, Applier: applier, Ledger: ledger, Prices: prices, Metrics: scraper, TLS: certs,
+		Router: router, Ledger: ledger, Prices: prices, Metrics: sampler, TLS: certs,
 	})
 	if err := firstAdmin(ctx, cfg, authSvc, auditLog, srv); err != nil {
 		return err
@@ -144,30 +139,19 @@ func serve() error {
 		wg.Add(1)
 		go func() { defer wg.Done(); f(ctx) }()
 	}
-	run(ledger.Run)
-	run(ingester.Run)
-	run(scraper.Run)
+	ledgerCtx, finishLedger := context.WithCancel(context.WithoutCancel(ctx))
+	defer finishLedger()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ledger.Run(ledgerCtx)
+	}()
+	run(sampler.Run)
 	run(func(ctx context.Context) { housekeeping(ctx, cfg, db, authSvc, auditLog, ledger, certs) })
-
-	if current, _ := applier.Current(); current != "" {
-		if err := sup.Start(); err != nil {
-			slog.Error("starting switchyard-server", "err", err)
-		}
-	} else {
-		slog.Info("no Switchyard config yet: open the web UI and run the setup wizard")
-	}
-	run(sup.Run)
 
 	plain := newServer(":"+strconv.Itoa(cfg.HTTPPort), srv.PlainHandler())
 	secure := &https{srv: newServer(":"+strconv.Itoa(cfg.HTTPSPort), srv.Handler())}
 	secure.srv.TLSConfig = &tls.Config{GetCertificate: certs.GetCertificate, MinVersion: tls.VersionTLS12}
-	// The Jev judge adapter: loopback only, since only switchyard-server calls it.
-	judge := newServer(net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.JudgePort)), jev.New(cfg.TypeSafeURL))
-	go func() {
-		if err := judge.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("Jev judge adapter stopped", "addr", judge.Addr, "err", err)
-		}
-	}()
 	go func() {
 		slog.Info("YardMaster listening", "http", plain.Addr, "version", version)
 		if err := plain.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -196,11 +180,15 @@ func serve() error {
 	slog.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout+10*time.Second)
 	defer cancel()
-	plain.Shutdown(shutdownCtx)
-	secure.shutdown(shutdownCtx)
+	if err := plain.Shutdown(shutdownCtx); err != nil {
+		_ = plain.Close()
+	}
+	if err := secure.srv.Shutdown(shutdownCtx); err != nil {
+		_ = secure.srv.Close()
+	}
+	router.Close()
+	finishLedger()
 	wg.Wait()
-	// After the router has stopped: its draining requests may still need a judge.
-	judge.Shutdown(shutdownCtx)
 	return nil
 }
 
@@ -221,12 +209,10 @@ func newServer(addr string, h http.Handler) *http.Server {
 type https struct {
 	srv  *http.Server
 	once sync.Once
-	on   bool
 }
 
 func (h *https) start() {
 	h.once.Do(func() {
-		h.on = true
 		go func() {
 			slog.Info("HTTPS listening", "addr", h.srv.Addr)
 			if err := h.srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -234,40 +220,6 @@ func (h *https) start() {
 			}
 		}()
 	})
-}
-
-func (h *https) shutdown(ctx context.Context) {
-	if h.on {
-		h.srv.Shutdown(ctx)
-	}
-}
-
-// switchyardEnv builds switchyard-server's environment: a minimal base plus the provider
-// keys its config names. YardMaster's own secrets (admin password, master key, proxy
-// secret) are never passed on.
-func switchyardEnv(keys *secrets.Store) func(string) ([]string, error) {
-	return func(configPath string) ([]string, error) {
-		env := []string{"PATH=" + os.Getenv("PATH"), "HOME=/tmp"}
-		for _, name := range []string{"RUST_LOG", "TZ", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE"} {
-			if v, ok := os.LookupEnv(name); ok {
-				env = append(env, name+"="+v)
-			}
-		}
-		text, err := os.ReadFile(configPath)
-		if err != nil {
-			return nil, err
-		}
-		parsed, err := deploy.Parse(string(text))
-		if err != nil {
-			// Let switchyard-server report the TOML error itself.
-			return env, nil
-		}
-		provider, err := keys.Env(parsed.KeyEnvNames())
-		if err != nil {
-			return nil, err
-		}
-		return append(env, provider...), nil
-	}
 }
 
 // firstAdmin creates the admin from YARDMASTER_ADMIN_PASSWORD, or arms the first-run

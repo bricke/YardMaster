@@ -6,3 +6,5 @@ internal/httpapi/dist/*
 /yardmaster
 *.test
 coverage.out
+
+/third_party/

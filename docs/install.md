@@ -1,8 +1,7 @@
 # Installing and running YardMaster
 
-YardMaster is software made of one Go binary, with the web UI built in, plus Switchyard's
-`switchyard-server`, which YardMaster starts and supervises. It's delivered as a Docker image that
-holds both. You can also build and run it [without Docker](#without-docker).
+YardMaster is a Go binary with the web UI and Switchyard WASM guest embedded.
+Use the Docker image or [build the binary directly](#without-docker).
 
 ## Get the image
 
@@ -16,11 +15,11 @@ Pin a version so an upgrade happens only when you choose it:
 docker pull ghcr.io/bricke/yardmaster:0.2
 ```
 
-To build it yourself instead, from a release tag or `main`: Switchyard publishes no image, so the
-build compiles it from a pinned release, and the first build takes several minutes.
+On `main`, the image build compiles the Switchyard WASM guest from a resolved SHA.
+Set `SHA` to reproduce a specific build.
 
 ```bash
-make image            # tags yardmaster:latest, and the YardMaster and Switchyard versions
+make image            # tags yardmaster:latest and the YardMaster version
 ```
 
 ## Run it
@@ -46,15 +45,8 @@ common one is still weak.
 
 ## Without Docker
 
-The Docker image is the tested way to run YardMaster. Outside it, you need three things:
-
-1. **The YardMaster binary.** `make build` builds the UI and then the Go binary, which embeds the
-   UI. It needs Go 1.26 and Node 22.
-2. **`switchyard-server`.** Build it from the Switchyard source, at the release and commit in the
-   `Dockerfile` (`SWITCHYARD_TAG`, `SWITCHYARD_COMMIT`), with `cargo build --locked --release -p switchyard-server`. Put it on the `PATH`,
-   or point `YARDMASTER_SWITCHYARD_BIN` at it. The image pins an exact Switchyard commit, and other
-   versions are untested.
-3. **A writable data folder.** The default is `/data`. Set `YARDMASTER_DATA` to use another one.
+Install Go 1.26, Node 22, and rustup. Run `make switchyard` to build the guest
+and `make build` to build the binary. Use a writable data directory, which defaults to `/data`.
 
 ```bash
 YARDMASTER_DATA=/var/lib/yardmaster \
@@ -63,8 +55,7 @@ YARDMASTER_SECRET_KEY="…" \
 ```
 
 To keep it running, use your service manager (systemd, for example) and set the environment
-variables there. YardMaster restarts `switchyard-server` itself when you apply a config. Running
-without Docker hasn't been tested outside development.
+variables there. Applying a deployment swaps the routers in memory.
 
 ## First sign-in
 
@@ -94,7 +85,7 @@ To use your own certificate instead, put `custom.crt` and `custom.key` in `/data
 
 Set `YARDMASTER_AUTH=proxy` when a portal in front of YardMaster handles sign-in and TLS. The
 `YARDMASTER_PROXY_*` variables tell YardMaster which headers and addresses to trust. See
-[Identity](architecture.md#identity) and [Configuration](architecture.md#configuration-env-vars) in
+[Identity and authentication](architecture.md#identity-and-authentication) and [Configuration](architecture.md#process-and-storage) in
 the architecture.
 
 If the proxy reaches YardMaster under a different name than the one in the browser (for example
@@ -117,17 +108,17 @@ the shared secret, or one from an address in `YARDMASTER_PROXY_ADDRESSES`.
 | `YARDMASTER_SECRET_KEY` | | Encrypts provider keys at rest (recommended) |
 | `YARDMASTER_PUBLIC_HOST` | | The DNS name for HTTPS, instead of setting it in the UI |
 | `YARDMASTER_TLS` | `auto` | Set `off` to serve plain HTTP only |
-| `YARDMASTER_SHUTDOWN_TIMEOUT` | `30s` | How long in-flight requests get to finish when the router restarts |
+| `YARDMASTER_SHUTDOWN_TIMEOUT` | `30s` | How long in-flight requests get to finish during process shutdown |
 | `YARDMASTER_USAGE_RETENTION_DAYS` | `90` | How long per-request usage rows are kept; monthly totals are kept |
 | `YARDMASTER_AUDIT_RETENTION_DAYS` | `365` | How long the audit log is kept |
 | `YARDMASTER_AUTH` | `builtin` | Set `proxy` to run behind another proxy that signs people in |
 | Provider keys, e.g. `OPENROUTER_API_KEY` | | Used as is, and shown read-only in the UI |
 
-The [architecture](architecture.md#configuration-env-vars) lists the rest, including the ports and
-the proxy settings.
+The rest, including the ports and the proxy settings, are read in
+[`internal/settings/settings.go`](../internal/settings/settings.go).
 
 ## Backups
 
-Everything YardMaster keeps is in `/data`: the database, the provider keys, the Switchyard config
+Everything YardMaster keeps is in `/data`: the database, the provider keys, the applied deployment
 and its history, and the certificates. Back up that volume. If you set `YARDMASTER_SECRET_KEY`,
 store it separately. `/data` never contains prompts or responses.

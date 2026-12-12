@@ -25,14 +25,13 @@ import (
 
 	"yardmaster/internal/audit"
 	"yardmaster/internal/auth"
-	"yardmaster/internal/deploy"
 	"yardmaster/internal/gateway"
 	"yardmaster/internal/httpx"
 	"yardmaster/internal/metrics"
+	"yardmaster/internal/routing"
 	"yardmaster/internal/secrets"
 	"yardmaster/internal/settings"
 	"yardmaster/internal/store"
-	"yardmaster/internal/supervisor"
 	"yardmaster/internal/tlsca"
 	"yardmaster/internal/usage"
 )
@@ -50,11 +49,10 @@ type Deps struct {
 	Auth     *auth.Service
 	Audit    *audit.Log
 	Keys     *secrets.Store
-	Sup      *supervisor.Supervisor
-	Applier  *deploy.Applier
+	Router   *routing.Registry
 	Ledger   *usage.Ledger
 	Prices   *usage.Prices
-	Metrics  *metrics.Scraper
+	Metrics  *metrics.Sampler
 	TLS      *tlsca.Manager
 }
 
@@ -64,6 +62,7 @@ type Server struct {
 	static     fs.FS
 	instanceID string
 
+	applyMu   sync.Mutex // orders publication, draft updates, and audit entries
 	setupMu   sync.Mutex
 	setupCode string // first-run code printed to the log; "" once used
 
@@ -74,7 +73,7 @@ type Server struct {
 
 func New(d Deps) *Server {
 	s := &Server{Deps: d}
-	s.gateway = gateway.New(d.Sup.URL(), s.identifyGatewayCaller, d.Ledger)
+	s.gateway = gateway.New(d.Router, s.identifyGatewayCaller, d.Ledger, d.Metrics)
 	sub, err := fs.Sub(dist, "dist")
 	if err != nil {
 		panic(err)
@@ -117,7 +116,12 @@ func (s *Server) app() http.Handler {
 
 	// Open endpoints.
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		_, _, ready := s.Router.Deployment()
+		status := "not_configured"
+		if ready {
+			status = "ready"
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": status})
 	})
 	mux.HandleFunc("GET /api/instance-id", s.handleInstanceID)
 	mux.HandleFunc("GET /ca.crt", s.handleCACert)
@@ -158,9 +162,7 @@ func (s *Server) app() http.Handler {
 	admin("GET /api/admin/keys", s.handleKeys)
 	admin("PUT /api/admin/keys/{name}", s.handleSetKey)
 	admin("DELETE /api/admin/keys/{name}", s.handleDeleteKey)
-	admin("GET /api/admin/switchyard", s.handleSwitchyard)
-	admin("POST /api/admin/switchyard/restart", s.handleRestart)
-	admin("POST /api/admin/switchyard/stats-reset", s.handleStatsReset)
+	admin("GET /api/admin/router", s.handleRouter)
 	admin("POST /api/admin/playground", s.handlePlayground)
 	admin("GET /api/admin/prices", s.handlePrices)
 	admin("PUT /api/admin/prices/{target}", s.handleSetPrice)
@@ -380,17 +382,6 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 
 func writeOK(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// writeApplyError reports a failed apply or restart, with switchyard-server's last log
-// lines, and reports whether err was one.
-func writeApplyError(w http.ResponseWriter, err error) bool {
-	var ae *deploy.ApplyError
-	if !errors.As(err, &ae) {
-		return false
-	}
-	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": ae.Reason, "apply_error": ae})
-	return true
 }
 
 // readJSON decodes a small JSON body into v.

@@ -43,6 +43,10 @@
     { path: '/help/routing', page: Help, role: 'any', label: 'How routing works', group: 'Help' },
   ]
 
+  const switchyardLabel = $derived(/^[0-9a-f]{40}$/i.test(session.switchyardVersion)
+    ? `main @ ${session.switchyardVersion.slice(0, 8)}`
+    : session.switchyardVersion)
+
   const role = $derived(session.user?.role)
   const visible = $derived(pages.filter((p) => p.role === 'any' || p.role === role))
   const current = $derived(visible.find((p) => p.path === route.path))
@@ -142,7 +146,7 @@
       {/each}
       <div class="foot muted">
         <div>YardMaster {session.version}</div>
-        <div>Switchyard {session.switchyardVersion}</div>
+        <div>Switchyard {switchyardLabel}</div>
       </div>
     </nav>
 

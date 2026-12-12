@@ -40,10 +40,7 @@
   const routerNote = $derived.by(() => {
     const sy = data?.switchyard
     if (!sy) return ''
-    const parts = []
-    if (sy.started_at) parts.push(`since ${isoTime(sy.started_at)}`)
-    if (sy.restarts) parts.push(`${sy.restarts} crash restart${sy.restarts === 1 ? '' : 's'}`)
-    return parts.join(' · ')
+    return sy.state === 'up' ? `Applied ${isoTime(sy.applied_at)}` : ''
   })
   const lastHour = $derived.by(() => {
     const sum = (k) => live.reduce((a, p) => a + p[k], 0)

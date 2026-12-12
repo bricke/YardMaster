@@ -3,11 +3,8 @@
   let { status } = $props()
   const look = {
     up: ['good', '●', 'Router up'],
-    restarting: ['warning', '↻', 'Router restarting'],
-    starting: ['warning', '↻', 'Router starting'],
     down: ['critical', '✕', 'Router down'],
-    stopped: ['critical', '✕', 'Router stopped'],
-    unconfigured: ['warning', '○', 'Not configured'],
+    not_configured: ['warning', '○', 'Not configured'],
   }
   const [kind, icon, label] = $derived(look[status] || ['', '?', 'Router status unknown'])
 </script>

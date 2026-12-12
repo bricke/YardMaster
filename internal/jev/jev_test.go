@@ -2,6 +2,7 @@ package jev
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,7 +67,7 @@ func judgeBody(schema string, stream bool, user ...string) string {
 	return string(b)
 }
 
-func setup(t *testing.T, reply func(int, http.ResponseWriter)) (*fakeJev, http.Handler) {
+func setup(t *testing.T, reply func(int, http.ResponseWriter)) (*fakeJev, *Adapter) {
 	t.Helper()
 	f := &fakeJev{reply: reply}
 	up := httptest.NewServer(f)
@@ -74,23 +75,18 @@ func setup(t *testing.T, reply func(int, http.ResponseWriter)) (*fakeJev, http.H
 	return f, New(up.URL)
 }
 
-func post(h http.Handler, body string, headers ...string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest("POST", PathPrefix+"/chat/completions", strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer ts-key")
-	for i := 0; i+1 < len(headers); i += 2 {
-		req.Header.Set(headers[i], headers[i+1])
+func evaluate(t *testing.T, a *Adapter, body string) json.RawMessage {
+	t.Helper()
+	raw, err := a.Judge(t.Context(), "ts-key", "jev-latest", []byte(body), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
+	return raw
 }
 
 func TestCapabilityVerdict(t *testing.T) {
 	f, h := setup(t, answer(0.873, "LIM-2"))
-	rec := post(h, judgeBody(capabilitySchema, false, "Design a CRDT editor.", "yes, go ahead", trailingInstruction))
-	if rec.Code != 200 {
-		t.Fatalf("status %d: %s", rec.Code, rec.Body)
-	}
+	raw := evaluate(t, h, judgeBody(capabilitySchema, false, "Design a CRDT editor.", "yes, go ahead", trailingInstruction))
 	var out struct {
 		Model   string `json:"model"`
 		Choices []struct {
@@ -100,7 +96,7 @@ func TestCapabilityVerdict(t *testing.T) {
 			PromptTokens int `json:"prompt_tokens"`
 		} `json:"usage"`
 	}
-	json.Unmarshal(rec.Body.Bytes(), &out)
+	json.Unmarshal(raw, &out)
 	var v verdict
 	if err := json.Unmarshal([]byte(out.Choices[0].Message.Content), &v); err != nil {
 		t.Fatalf("content isn't a verdict: %q", out.Choices[0].Message.Content)
@@ -114,7 +110,7 @@ func TestCapabilityVerdict(t *testing.T) {
 	// The key is passed on; the state is the opening task and the latest user message,
 	// without Switchyard's own trailing instruction.
 	if f.auth[0] != "Bearer ts-key" {
-		t.Errorf("upstream auth %q", f.auth[0])
+		t.Error("upstream did not receive the expected fixture credential")
 	}
 	st := f.calls[0].State
 	if st["opening_task"] != "Design a CRDT editor." || st["latest_user_message"] != "yes, go ahead" {
@@ -129,13 +125,13 @@ func TestCapabilityVerdict(t *testing.T) {
 
 func TestUnknownRuleIsUnmatched(t *testing.T) {
 	_, h := setup(t, answer(0.4, "none"))
-	rec := post(h, judgeBody(capabilitySchema, false, "Write a haiku."))
+	raw := evaluate(t, h, judgeBody(capabilitySchema, false, "Write a haiku."))
 	var out struct {
 		Choices []struct {
 			Message struct{ Content string } `json:"message"`
 		} `json:"choices"`
 	}
-	json.Unmarshal(rec.Body.Bytes(), &out)
+	json.Unmarshal(raw, &out)
 	var v verdict
 	json.Unmarshal([]byte(out.Choices[0].Message.Content), &v)
 	if v.PrimaryRule != noRule || v.CapabilityBoundary != "unmatched" {
@@ -153,45 +149,38 @@ func TestDefaultCardWhenPromptHasNone(t *testing.T) {
 }
 
 func TestOnlyTheCapabilityJudge(t *testing.T) {
-	f, h := setup(t, answer(0.9, "SUP-1"))
-	if rec := post(h, judgeBody("EscalationDecision", false, "task")); rec.Code != http.StatusBadRequest {
-		t.Errorf("escalation judge: %d", rec.Code)
-	}
-	plain := `{"model":"jev-latest","messages":[{"role":"user","content":"hello"}]}`
-	if rec := post(h, plain); rec.Code != http.StatusBadRequest {
-		t.Errorf("ordinary chat request: %d", rec.Code)
+	f, a := setup(t, answer(0.9, "SUP-1"))
+	for _, body := range []string{
+		judgeBody("EscalationDecision", false, "task"),
+		`{"model":"jev-latest","messages":[{"role":"user","content":"hello"}]}`,
+	} {
+		if _, err := a.Judge(t.Context(), "ts-key", "jev-latest", []byte(body), nil); err == nil {
+			t.Error("Jev accepted an unsupported judge request")
+		}
 	}
 	if len(f.calls) != 0 {
 		t.Errorf("TypeSafe called %d times", len(f.calls))
 	}
-	// json_object mode sends no schema name; the capability prompt identifies the judge.
-	if rec := post(h, judgeBody("", false, "task")); rec.Code != 200 {
-		t.Errorf("json_object capability judge: %d %s", rec.Code, rec.Body)
-	}
+	evaluate(t, a, judgeBody("", false, "task"))
 }
 
 func TestNeedsAKey(t *testing.T) {
-	_, h := setup(t, answer(0.9, "SUP-1"))
-	if rec := post(h, judgeBody(capabilitySchema, false, "task"), "Authorization", ""); rec.Code != http.StatusUnauthorized {
-		t.Errorf("no key: %d", rec.Code)
+	f, a := setup(t, answer(0.9, "SUP-1"))
+	if _, err := a.Judge(t.Context(), "", "jev-latest", []byte(judgeBody(capabilitySchema, false, "task")), nil); err == nil || len(f.calls) != 0 {
+		t.Fatal("a request without a key reached Jev")
 	}
 }
 
-func TestUpstreamErrorsKeepRetryClasses(t *testing.T) {
-	for _, c := range []struct {
-		upstream, want int
-	}{{401, 401}, {429, 429}, {500, 502}, {503, 502}} {
-		_, h := setup(t, func(_ int, w http.ResponseWriter) {
+func TestUpstreamErrorsKeepStatus(t *testing.T) {
+	for _, status := range []int{401, 429, 500, 503} {
+		_, a := setup(t, func(_ int, w http.ResponseWriter) {
 			w.Header().Set("Retry-After", "2")
-			w.WriteHeader(c.upstream)
-			io.WriteString(w, `{"detail":{"error_type":"x"}}`)
+			w.WriteHeader(status)
 		})
-		rec := post(h, judgeBody(capabilitySchema, false, "task"))
-		if rec.Code != c.want {
-			t.Errorf("upstream %d: got %d", c.upstream, rec.Code)
-		}
-		if c.upstream == 429 && rec.Header().Get("Retry-After") != "2" {
-			t.Errorf("Retry-After not passed on")
+		_, err := a.Judge(t.Context(), "ts-key", "jev-latest", []byte(judgeBody(capabilitySchema, false, "task")), nil)
+		var upstream *UpstreamError
+		if !errors.As(err, &upstream) || upstream.Status != status || upstream.RetryAfter != "2" {
+			t.Errorf("missing status or retry metadata for %d", status)
 		}
 	}
 }
@@ -206,24 +195,10 @@ func TestTooLongIsRetriedShorter(t *testing.T) {
 		answer(0.2, "LIM-2")(n, w)
 	})
 	long := strings.Repeat("stack trace line\n", 5000)
-	if rec := post(h, judgeBody(capabilitySchema, false, long)); rec.Code != 200 {
-		t.Fatalf("status %d: %s", rec.Code, rec.Body)
-	}
+	evaluate(t, h, judgeBody(capabilitySchema, false, long))
 	first, second := f.calls[0].State["opening_task"].(string), f.calls[1].State["opening_task"].(string)
 	if len(first) > maxMessageChars+100 || len(second) > maxMessageChars/2+100 {
 		t.Errorf("state not clipped: %d then %d chars", len(first), len(second))
-	}
-}
-
-func TestStreaming(t *testing.T) {
-	_, h := setup(t, answer(0.9, "SUP-1"))
-	rec := post(h, judgeBody(capabilitySchema, true, "task"))
-	body := rec.Body.String()
-	if rec.Header().Get("Content-Type") != "text/event-stream" || !strings.HasSuffix(body, "data: [DONE]\n\n") {
-		t.Fatalf("not an event stream: %q", body)
-	}
-	if !strings.Contains(body, `\"p_solve\":0.9`) || !strings.Contains(body, `"prompt_tokens":950`) || !strings.Contains(body, `"finish_reason":"stop"`) {
-		t.Errorf("stream missing verdict, usage or finish: %s", body)
 	}
 }
 

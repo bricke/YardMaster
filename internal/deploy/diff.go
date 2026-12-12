@@ -1,6 +1,11 @@
 package deploy
 
-import "strings"
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+)
 
 // DiffLine is one line of a line-by-line comparison of two configs.
 type DiffLine struct {
@@ -66,4 +71,41 @@ func splitLines(s string) []string {
 		return nil
 	}
 	return strings.Split(s, "\n")
+}
+
+// ChangeSummary identifies edited deployment objects using only their validated aliases.
+func ChangeSummary(old, next *Deployment) string {
+	if old == nil {
+		old = &Deployment{}
+	}
+	names := changedAliases("provider", old.Clients, next.Clients, func(c Client) string { return c.Name })
+	names = append(names, changedAliases("target", old.Targets, next.Targets, func(t Target) string { return t.Name })...)
+	names = append(names, changedAliases("route", old.Routes, next.Routes, func(r Route) string { return r.Name })...)
+	if len(names) == 0 {
+		return "Reapplied deployment"
+	}
+	if len(names) > 12 {
+		names = append(names[:12], fmt.Sprintf("%d more", len(names)-12))
+	}
+	return strings.Join(names, ", ")
+}
+
+func changedAliases[T any](kind string, old, next []T, name func(T) string) []string {
+	before := make(map[string]T, len(old))
+	for _, item := range old {
+		before[name(item)] = item
+	}
+	var changes []string
+	for _, item := range next {
+		alias := name(item)
+		if prior, ok := before[alias]; !ok || !reflect.DeepEqual(prior, item) {
+			changes = append(changes, kind+" "+alias)
+		}
+		delete(before, alias)
+	}
+	for alias := range before {
+		changes = append(changes, kind+" "+alias)
+	}
+	slices.Sort(changes)
+	return changes
 }

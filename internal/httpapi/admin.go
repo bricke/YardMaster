@@ -1,12 +1,10 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"sort"
@@ -16,7 +14,7 @@ import (
 	"yardmaster/internal/audit"
 	"yardmaster/internal/auth"
 	"yardmaster/internal/deploy"
-	"yardmaster/internal/jev"
+	"yardmaster/internal/routing"
 	"yardmaster/internal/secrets"
 	"yardmaster/internal/usage"
 )
@@ -43,13 +41,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, u *auth.
 		logErr(w, err)
 		return
 	}
+	_, _, ready := s.Router.Deployment()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"switchyard": s.Sup.Status(),
+		"switchyard": s.routerStatus(),
 		"live":       s.Metrics.Points(),
 		"today":      summary,
 		"top_users":  byUser,
 		"errors":     errs,
-		"configured": s.Applier.Parsed() != nil,
+		"configured": ready,
 	})
 }
 
@@ -194,138 +193,108 @@ func deletedLabel(name string, at time.Time) string {
 
 // ---- deployment ----
 
+const deploymentDraft = "deployment.model"
+
+func (s *Server) draft(ctx context.Context) (*deploy.Deployment, error) {
+	var model deploy.Deployment
+	_, err := s.DB.GetSetting(ctx, deploymentDraft, &model)
+	return &model, err
+}
+
 func (s *Server) handleDeployment(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	model, source, err := s.Applier.Model(r.Context())
+	model, err := s.draft(r.Context())
 	if err != nil {
 		logErr(w, err)
 		return
 	}
-	current, err := s.Applier.Current()
-	if err != nil {
-		logErr(w, err)
-		return
-	}
+	applied, at, ready := s.Router.Deployment()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"model": model, "source": source, "toml": current, "formats": deploy.Formats,
-		"openai_efforts": deploy.OpenAIEfforts, "anthropic_efforts": deploy.AnthropicEfforts,
-		"typesafe_base_url": jev.BaseURL(s.Settings.JudgePort),
+		"model": model, "applied": applied, "applied_at": at, "configured": ready,
+		"formats": deploy.Formats, "openai_efforts": deploy.OpenAIEfforts, "anthropic_efforts": deploy.AnthropicEfforts,
 	})
 }
 
 func (s *Server) handleSaveModel(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	var d deploy.Deployment
-	if !readJSON(w, r, &d) {
+	var model deploy.Deployment
+	if !readJSON(w, r, &model) {
 		return
 	}
-	if err := s.Applier.SaveModel(r.Context(), &d); err != nil {
+	if err := s.DB.SetSetting(r.Context(), deploymentDraft, &model); err != nil {
 		logErr(w, err)
 		return
 	}
 	writeOK(w)
 }
 
-// candidate is either a wizard model or raw TOML.
 type candidate struct {
 	Model *deploy.Deployment `json:"model"`
-	TOML  string             `json:"toml"`
-}
-
-func (c candidate) render() (text, source string, err error) {
-	if c.Model != nil {
-		if err := c.Model.Validate(); err != nil {
-			return "", "", err
-		}
-		text, err := c.Model.TOML()
-		return text, deploy.SourceWizard, err
-	}
-	if strings.TrimSpace(c.TOML) == "" {
-		return "", "", errors.New("nothing to apply")
-	}
-	return c.TOML, deploy.SourceTOML, nil
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	var c candidate
-	if !readJSON(w, r, &c) {
+	var candidate candidate
+	if !readJSON(w, r, &candidate) {
 		return
 	}
-	text, _, err := c.render()
-	if err != nil {
-		writeJSON(w, http.StatusOK, &deploy.Preview{Errors: err.Error()})
+	if candidate.Model == nil {
+		writeError(w, http.StatusBadRequest, "deployment is required")
 		return
 	}
-	p, err := s.Applier.Preview(r.Context(), text)
-	if err != nil {
-		logErr(w, err)
-		return
+	persisted, _, ready := s.Router.Deployment()
+	current, _ := json.MarshalIndent(persisted, "", "  ")
+	next, _ := json.MarshalIndent(candidate.Model, "", "  ")
+	diff := deploy.Diff(string(current), string(next))
+	preview := map[string]any{"diff": diff, "deployment": candidate.Model, "changed": !ready || deploy.Changed(diff)}
+	if err := s.Router.Preview(candidate.Model); err != nil {
+		preview["errors"] = err.Error()
 	}
-	writeJSON(w, http.StatusOK, p)
+	writeJSON(w, http.StatusOK, preview)
 }
 
 func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	var c candidate
-	if !readJSON(w, r, &c) {
+	var candidate candidate
+	if !readJSON(w, r, &candidate) {
 		return
 	}
-	text, source, err := c.render()
-	if err != nil {
+	if candidate.Model == nil {
+		writeError(w, http.StatusBadRequest, "deployment is required")
+		return
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	previous, _, _ := s.Router.Deployment()
+	var appliedWarning *routing.AppliedWarning
+	if err := s.Router.Apply(r.Context(), candidate.Model); err != nil && !errors.As(err, &appliedWarning) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	previous, _ := s.Applier.Current()
-	// Applying drains and restarts the router; it shouldn't be cut short because the
-	// browser navigated away.
-	ctx := context.WithoutCancel(r.Context())
-	err = s.Applier.Apply(ctx, text, source, c.Model)
-	diff := diffText(previous, text)
-	var ae *deploy.ApplyError
-	if errors.As(err, &ae) && ae.RolledBack {
-		s.record(r, u, audit.ConfigRolledBack, ae.Reason+"\n"+diff)
+	var warnings []string
+	if appliedWarning != nil {
+		warnings = append(warnings, appliedWarning.Error())
 	}
-	switch {
-	case writeApplyError(w, err):
-	case err != nil:
-		logErr(w, err)
-	default:
-		s.record(r, u, audit.ConfigApplied, diff)
-		writeOK(w)
+	if err := s.DB.SetSetting(context.WithoutCancel(r.Context()), deploymentDraft, candidate.Model); err != nil {
+		warnings = append(warnings, "Deployment applied. Could not save the draft.")
 	}
-}
-
-// diffText is a compact diff for the audit log: changed lines only.
-func diffText(old, new string) string {
-	var b strings.Builder
-	for _, l := range deploy.Diff(old, new) {
-		if l.Op != " " {
-			b.WriteString(l.Op + " " + l.Text + "\n")
-		}
-	}
-	out := b.String()
-	if len(out) > 8000 {
-		out = out[:8000] + "\n…"
-	}
-	return out
+	s.record(r, u, audit.ConfigApplied, deploy.ChangeSummary(previous, candidate.Model))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warning": strings.Join(warnings, " ")})
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	h, err := s.Applier.History()
+	history, err := s.Router.History()
 	if err != nil {
 		logErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"history": h})
+	writeJSON(w, http.StatusOK, map[string]any{"history": history})
 }
 
 func (s *Server) handleHistoryConfig(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	text, err := s.Applier.HistoryConfig(r.PathValue("id"))
+	model, err := s.Router.HistoryDeployment(r.PathValue("id"))
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeError(w, http.StatusNotFound, "unknown history entry")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"toml": text})
+	writeJSON(w, http.StatusOK, map[string]any{"model": model})
 }
-
-// ---- provider keys ----
 
 type keyStatus struct {
 	Name   string   `json:"name"`
@@ -333,172 +302,103 @@ type keyStatus struct {
 	UsedBy []string `json:"used_by"`
 }
 
-// handleKeys lists every key variable the saved model or the running config names, with
-// where its value comes from. Values are never returned.
 func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	draft, err := s.draft(r.Context())
+	if err != nil {
+		logErr(w, err)
+		return
+	}
+	applied, _, _ := s.Router.Deployment()
 	used := map[string][]string{}
-	if model, _, err := s.Applier.Model(r.Context()); err == nil {
+	for _, model := range []*deploy.Deployment{draft, applied} {
+		if model == nil {
+			continue
+		}
 		for _, c := range model.Clients {
-			if c.Auth == deploy.AuthKey && c.KeyEnv != "" {
-				used[c.KeyEnv] = appendNew(used[c.KeyEnv], c.Name)
+			if c.Auth == deploy.AuthKey && c.KeyEnv != "" && !slices.Contains(used[c.KeyEnv], c.Name) {
+				used[c.KeyEnv] = append(used[c.KeyEnv], c.Name)
 			}
 		}
 	}
-	if p := s.Applier.Parsed(); p != nil {
-		for name, c := range p.Clients {
-			if c.APIKeyEnv != "" {
-				used[c.APIKeyEnv] = appendNew(used[c.APIKeyEnv], name)
-			}
-		}
-	}
-	// The wizard also asks about names it hasn't saved yet.
 	for _, name := range strings.Split(r.URL.Query().Get("names"), ",") {
 		if name = strings.TrimSpace(name); secrets.ValidName(name) {
-			if _, ok := used[name]; !ok {
+			if _, exists := used[name]; !exists {
 				used[name] = []string{}
 			}
 		}
 	}
+	managed, err := s.Keys.ManagedNames()
+	if err != nil {
+		logErr(w, err)
+		return
+	}
+	for _, name := range managed {
+		if _, exists := used[name]; !exists {
+			used[name] = []string{}
+		}
+	}
 	out := []keyStatus{}
 	for name, clients := range used {
-		st, err := s.Keys.Status(name)
+		status, err := s.Keys.Status(name)
 		if err != nil {
 			logErr(w, err)
 			return
 		}
 		sort.Strings(clients)
-		out = append(out, keyStatus{Name: name, Status: st, UsedBy: clients})
+		out = append(out, keyStatus{Name: name, Status: status, UsedBy: clients})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	writeJSON(w, http.StatusOK, map[string]any{"keys": out, "encrypted": s.Keys.Encrypted()})
 }
 
-func appendNew(list []string, v string) []string {
-	if slices.Contains(list, v) {
-		return list
-	}
-	return append(list, v)
-}
-
-// runningConfigUses reports whether the applied config reads a key from the variable name.
-func (s *Server) runningConfigUses(name string) bool {
-	p := s.Applier.Parsed()
-	return p != nil && slices.Contains(p.KeyEnvNames(), name)
-}
-
-// handleSetKey stores a key. If the running config uses it, Switchyard is restarted
-// through the safe apply path, since keys only reach it at start.
 func (s *Server) handleSetKey(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	name := r.PathValue("name")
 	var in struct {
 		Value string `json:"value"`
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
-	before, _ := s.Keys.Status(name)
-	if err := s.Keys.Set(name, strings.TrimSpace(in.Value)); err != nil {
+	name := r.PathValue("name")
+	var warning *routing.KeySavedWarning
+	if err := s.Router.SetKey(name, strings.TrimSpace(in.Value)); err != nil && !errors.As(err, &warning) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	detail := name + " set"
-	if before == secrets.FromUI {
-		detail = name + " replaced"
-	}
-	s.record(r, u, audit.KeySet, detail)
-	if !s.runningConfigUses(name) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarted": false})
+	s.record(r, u, audit.KeySet, name)
+	if warning != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warning": warning.Error()})
 		return
 	}
-	err := s.Applier.Restart(context.WithoutCancel(r.Context()))
-	switch {
-	case writeApplyError(w, err):
-	case err != nil:
-		logErr(w, err)
-	default:
-		s.record(r, u, audit.SwitchyardRestart, "to load "+name)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarted": true})
-	}
+	writeOK(w)
 }
 
 func (s *Server) handleDeleteKey(w http.ResponseWriter, r *http.Request, u *auth.User) {
 	name := r.PathValue("name")
-	if s.runningConfigUses(name) {
-		writeError(w, http.StatusBadRequest, "the running config uses "+name+"; remove it from the config first")
-		return
-	}
-	if err := s.Keys.Delete(name); err != nil {
-		logErr(w, err)
+	if err := s.Router.DeleteKey(name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.record(r, u, audit.KeyDeleted, name)
 	writeOK(w)
 }
 
-// ---- switchyard ----
-
-func (s *Server) handleSwitchyard(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	out := map[string]any{
-		"status":  s.Sup.Status(),
-		"logs":    s.Sup.Logs(),
-		"version": s.Settings.SwitchyardVersion,
+func (s *Server) routerStatus() map[string]any {
+	_, at, ready := s.Router.Deployment()
+	state := "not_configured"
+	if ready {
+		state = "up"
 	}
-	if stats, err := s.switchyardCall(r.Context(), http.MethodGet, "/v1/stats"); err == nil {
-		out["stats"] = stats
-	}
-	writeJSON(w, http.StatusOK, out)
+	return map[string]any{"state": state, "applied_at": at, "backend": "wasm", "version": s.Settings.SwitchyardVersion}
 }
 
-func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	err := s.Applier.Restart(context.WithoutCancel(r.Context()))
-	var ae *deploy.ApplyError
-	if errors.As(err, &ae) {
-		s.record(r, u, audit.SwitchyardRestart, "failed: "+ae.Reason)
-	}
-	if writeApplyError(w, err) {
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.record(r, u, audit.SwitchyardRestart, "")
-	writeOK(w)
+func (s *Server) handleRouter(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	status := s.routerStatus()
+	status["targets"] = s.Metrics.Targets()
+	writeJSON(w, http.StatusOK, status)
 }
 
-func (s *Server) handleStatsReset(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	if _, err := s.switchyardCall(r.Context(), http.MethodPost, "/v1/stats/reset"); err != nil {
-		writeError(w, http.StatusBadGateway, "the router isn't reachable")
-		return
-	}
-	s.record(r, u, audit.StatsReset, "")
-	writeOK(w)
-}
-
-// switchyardCall calls one of switchyard-server's own admin endpoints on loopback.
-func (s *Server) switchyardCall(ctx context.Context, method, path string) (json.RawMessage, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, method, s.Sup.URL()+path, nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status %d", resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	return json.RawMessage(b), err
-}
-
-// playgroundLabel is the name playground calls are recorded under. The brackets keep it
-// from ever being someone's username, so nobody sees them as their own usage.
 const playgroundLabel = "(playground)"
 
-// handlePlayground asks Switchyard which target it would pick (POST /v1/decision). The
-// classifier and judge calls it makes still cost tokens, so they are recorded under the
-// admin's name with origin playgroundLabel.
 func (s *Server) handlePlayground(w http.ResponseWriter, r *http.Request, u *auth.User) {
 	var in struct {
 		Route   string `json:"route"`
@@ -512,44 +412,28 @@ func (s *Server) handlePlayground(w http.ResponseWriter, r *http.Request, u *aut
 		return
 	}
 	body, _ := json.Marshal(map[string]any{
-		"input_format": "openai_chat",
-		"request": map[string]any{
-			"model":    in.Route,
-			"messages": []map[string]string{{"role": "user", "content": in.Message}},
-		},
+		"model": in.Route, "messages": []map[string]string{{"role": "user", "content": in.Message}},
 	})
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.Sup.URL()+"/v1/decision", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	requestID := fmt.Sprintf("ym-playground-%d", time.Now().UnixNano())
-	req.Header.Set("X-Switchyard-Origin", playgroundLabel)
-	req.Header.Set("X-Switchyard-Trial-Id", requestID)
 	start := time.Now()
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "the router isn't reachable")
-		return
+	var batch usage.Batch
+	raw, rejected := s.Router.Invoke(ctx, routing.Invocation{Path: "/v1/chat/completions", Body: body, Decide: true, Batch: &batch})
+	status := http.StatusOK
+	if rejected != nil {
+		status = rejected.Status
+		raw, _ = json.Marshal(map[string]any{"error": map[string]string{"message": rejected.Message}})
 	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	attempts := batch.Freeze(false)
+	s.Metrics.ObserveAttempts(attempts)
 	s.Ledger.AddGateway(usage.GatewayEvent{
-		RequestID: requestID, At: start, UserID: u.ID, UserName: playgroundLabel,
-		TokenName: "playground (" + u.Username + ")", Route: in.Route, Status: resp.StatusCode,
+		RequestID: fmt.Sprintf("ym-playground-%d", start.UnixNano()), At: start, UserName: playgroundLabel,
+		TokenName: "playground (" + u.Username + ")", Route: in.Route, Status: status,
 		LatencyMS: time.Since(start).Milliseconds(),
-	})
+	}, attempts...)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": resp.StatusCode, "elapsed_ms": time.Since(start).Milliseconds(), "result": asJSON(raw),
+		"status": status, "elapsed_ms": time.Since(start).Milliseconds(), "result": raw,
 	})
-}
-
-// asJSON passes a JSON body through as is, and wraps anything else as a JSON string.
-func asJSON(b []byte) json.RawMessage {
-	if json.Valid(b) {
-		return b
-	}
-	q, _ := json.Marshal(string(b))
-	return q
 }
 
 // ---- prices ----
@@ -566,9 +450,10 @@ func (s *Server) handlePrices(w http.ResponseWriter, r *http.Request, u *auth.Us
 	}
 	out := []row{}
 	seen := map[string]bool{}
-	if p := s.Applier.Parsed(); p != nil {
-		for _, name := range p.TargetNames() {
-			rw := row{Target: name, ModelID: p.TargetModel(name)}
+	if model, _, ready := s.Router.Deployment(); ready {
+		for _, target := range model.Targets {
+			name := target.Name
+			rw := row{Target: name, ModelID: target.ModelID}
 			if pr, ok := prices[name]; ok {
 				rw.Price = &pr
 			}

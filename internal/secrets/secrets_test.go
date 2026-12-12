@@ -32,9 +32,9 @@ func TestEnvWinsAndIsReadOnly(t *testing.T) {
 	if st, _ := s.Status("MISSING"); st != Missing {
 		t.Fatalf("status %s", st)
 	}
-	env, _ := s.Env([]string{"FROM_UI", "FROM_ENV", "MISSING"})
-	if strings.Join(env, ",") != "FROM_ENV=env-value,FROM_UI=ui-value" {
-		t.Fatalf("env %v", env)
+	env, _ := s.Resolve([]string{"FROM_UI", "FROM_ENV", "MISSING"})
+	if len(env) != 2 || env["FROM_ENV"] != "env-value" || env["FROM_UI"] != "ui-value" {
+		t.Fatal("unexpected fixture credential resolution")
 	}
 }
 
@@ -60,9 +60,9 @@ func TestEncryptedAtRest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, _ := again.Env([]string{"API_KEY"})
-	if len(env) != 1 || env[0] != "API_KEY=sk-very-secret" {
-		t.Fatalf("env %v", env)
+	env, _ := again.Resolve([]string{"API_KEY"})
+	if len(env) != 1 || env["API_KEY"] != "sk-very-secret" {
+		t.Fatal("unexpected fixture credential resolution")
 	}
 }
 
@@ -117,8 +117,8 @@ func TestSHA256FileIsReSavedWithArgon2id(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if env, _ := s.Env([]string{"API_KEY"}); len(env) != 1 || env[0] != "API_KEY=sk-old" {
-		t.Fatalf("env %v", env)
+	if env, _ := s.Resolve([]string{"API_KEY"}); len(env) != 1 || env["API_KEY"] != "sk-old" {
+		t.Fatal("unexpected fixture credential resolution")
 	}
 	raw, _ := os.ReadFile(filepath.Join(dir, "provider-keys"))
 	if !strings.HasPrefix(string(raw), passphrasePrefix) {
@@ -128,8 +128,8 @@ func TestSHA256FileIsReSavedWithArgon2id(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if env, _ := again.Env([]string{"API_KEY"}); len(env) != 1 {
-		t.Fatalf("after the re-save: %v", env)
+	if env, _ := again.Resolve([]string{"API_KEY"}); len(env) != 1 {
+		t.Fatal("could not resolve the fixture credential after re-save")
 	}
 }
 
@@ -172,7 +172,7 @@ func TestYardMasterVariablesCantHoldKeys(t *testing.T) {
 	if st, _ := s.Status("YARDMASTER_SECRET_KEY"); st != Missing {
 		t.Errorf("status %s, want %s", st, Missing)
 	}
-	if env, _ := s.Env([]string{"YARDMASTER_SECRET_KEY"}); len(env) != 0 {
-		t.Errorf("YardMaster's own secret reached the env: %v", env)
+	if env, _ := s.Resolve([]string{"YARDMASTER_SECRET_KEY"}); len(env) != 0 {
+		t.Error("a reserved YardMaster credential was returned")
 	}
 }

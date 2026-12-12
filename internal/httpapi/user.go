@@ -11,19 +11,16 @@ import (
 	"yardmaster/internal/auth"
 	"yardmaster/internal/deploy"
 	"yardmaster/internal/settings"
-	"yardmaster/internal/supervisor"
 	"yardmaster/internal/tlsca"
 	"yardmaster/internal/usage"
 )
 
-// handleStatus is the router badge every user sees: up, restarting or down.
+// handleStatus is the router badge every user sees.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, u *auth.User) {
-	state := s.Sup.Status().State
-	switch state {
-	case supervisor.StateStarting:
-		state = supervisor.StateRestarting
-	case supervisor.StateStopped, supervisor.StateUnconfigured:
-		state = supervisor.StateDown
+	_, _, ready := s.Router.Deployment()
+	state := "down"
+	if ready {
+		state = "up"
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"state": state})
 }
@@ -34,9 +31,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, u *auth.U
 	origin := s.publicOrigin(r)
 	var routes []string
 	strategies := []deploy.RouteStrategy{}
-	if p := s.Applier.Parsed(); p != nil {
-		routes = p.RouteIDs()
-		strategies = p.RouteStrategies()
+	if model, _, ready := s.Router.Deployment(); ready {
+		for _, route := range model.Routes {
+			routes = append(routes, route.ID)
+			strategies = append(strategies, deploy.RouteStrategy{ID: route.ID, Strategy: route.Type})
+		}
 	}
 	active, _ := s.httpsActive(r.Context())
 	out := map[string]any{

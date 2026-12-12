@@ -4,3 +4,5 @@ web/dist
 internal/httpapi/dist
 data
 *.test
+
+third_party

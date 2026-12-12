@@ -66,7 +66,7 @@ const reservedPrefix = "YARDMASTER_"
 
 // ValidName reports whether name can hold a provider key: an environment variable name
 // outside YARDMASTER_*. A config naming one of YardMaster's own variables would otherwise
-// hand its value to switchyard-server, which sends it to the provider's base URL.
+// hand its value to the router, which sends it to the provider's base URL.
 func ValidName(name string) bool {
 	return envNamePattern.MatchString(name) && !strings.HasPrefix(name, reservedPrefix)
 }
@@ -227,26 +227,41 @@ func (s *Store) Delete(name string) error {
 	return s.save(keys)
 }
 
-// Env returns NAME=value pairs for the given names, for switchyard-server's environment.
-// Container environment values win over UI-set ones. Missing and invalid names are left
-// out.
-func (s *Store) Env(names []string) ([]string, error) {
+// ManagedNames lists UI-managed key names, including unused keys.
+func (s *Store) ManagedNames() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys, err := s.load()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(keys))
+	for name := range keys {
+		if ValidName(name) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// Resolve returns only the explicitly requested provider credentials.
+func (s *Store) Resolve(names []string) (map[string]string, error) {
 	s.mu.Lock()
 	keys, err := s.load()
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(names)
-	var out []string
+	out := make(map[string]string, len(names))
 	for _, name := range names {
 		if !ValidName(name) {
 			continue
 		}
-		if v, ok := s.lookup(name); ok && v != "" {
-			out = append(out, name+"="+v)
-		} else if v := keys[name]; v != "" {
-			out = append(out, name+"="+v)
+		if value, ok := s.lookup(name); ok && value != "" {
+			out[name] = value
+		} else if value := keys[name]; value != "" {
+			out[name] = value
 		}
 	}
 	return out, nil

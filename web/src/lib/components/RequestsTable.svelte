@@ -30,7 +30,7 @@
             {:else if r.status < 400}<span class="chip good">✓ {r.status}</span>
             {:else}<span class="chip critical" title={r.error}>✕ {r.status}</span>{/if}
           </td>
-          <td class="num">{cost(r.cost, r.currency)}</td>
+          <td class="num">{cost(r.cost, r.currency)}{r.cost != null && r.cost_incomplete ? ' partial' : ''}</td>
         </tr>
       {:else}
         <tr><td colspan={showUser ? 11 : 10} class="muted">No requests yet.</td></tr>
