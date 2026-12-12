@@ -168,6 +168,22 @@ func TestClassifyProviderFailure(t *testing.T) {
 	}
 }
 
+func TestClassifyOverflowOutsideTheEnvelope(t *testing.T) {
+	for body, overflow := range map[string]bool{
+		`{"object":"error","message":"This model's maximum context length is 32768 tokens","type":"BadRequestError","code":400}`: true,
+		`{"error":{"message":"maximum context length is 8192 tokens"}}`:                                                          true,
+		`maximum context length exceeded`:                                                 true,
+		`{"message":"maximum context length is 8192 tokens"}`:                             false,
+		`{"error":{"message":"bad"},"object":"error","message":"maximum context length"}`: false,
+		`{"object":"error","message":"temperature must be at most 1.5"}`:                  false,
+	} {
+		got := classify(switchyard.FormatOpenAIChat, 400, []byte(body), "")
+		if got.fallback != overflow || (got.Code == "context_length_exceeded") != overflow {
+			t.Errorf("%s: fallback %v, code %q", body, got.fallback, got.Code)
+		}
+	}
+}
+
 func TestClassifyKeepsNonEnvelopeMessages(t *testing.T) {
 	for body, want := range map[string]string{
 		`{"object":"error","message":"Extra inputs are not permitted","type":"invalid_request_message_error","param":null,"code":null}`: "Extra inputs are not permitted",

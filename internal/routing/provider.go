@@ -193,8 +193,10 @@ func classify(format string, status int, body []byte, retryAfter string) *Failur
 	}
 	err := upstreamFailure()
 	err.policy = envelope.Error.Code == "content_policy_violation"
+	overflow := strings.Contains(kind, "context_length") || strings.Contains(kind, "context_overflow") ||
+		(status == 400 && contextOverflow(format, kind, overflowText(body)))
 	switch {
-	case strings.Contains(kind, "context_length") || strings.Contains(kind, "context_overflow") || (status == 400 && contextOverflow(format, kind, envelope.Error.Message)):
+	case overflow:
 		err.fallback = true
 	case status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500:
 		err.retry = !attachmentRejected(status, envelope.Error.Message, body, err.policy)
@@ -206,7 +208,9 @@ func classify(format string, status int, body []byte, retryAfter string) *Failur
 	if status >= 400 && status < 500 {
 		err.Status = status
 		err.Code = envelope.Error.Code
-		if err.Code == "" {
+		if overflow {
+			err.Code = "context_length_exceeded"
+		} else if err.Code == "" {
 			err.Code = "invalid_request_error"
 		}
 		err.Message = http.StatusText(status)
@@ -231,6 +235,31 @@ func classify(format string, status int, body []byte, retryAfter string) *Failur
 	}
 	err.RetryAfter = retryAfter
 	return err
+}
+
+// overflowText returns the message Switchyard's is_overflow_body checks for overflow
+// phrases: error.message, the top-level message of an "object":"error" body, or the
+// raw text of a body that isn't JSON.
+func overflowText(body []byte) string {
+	if !json.Valid(body) {
+		return string(body)
+	}
+	var value map[string]json.RawMessage
+	if json.Unmarshal(body, &value) != nil {
+		return ""
+	}
+	if raw, ok := value["error"]; ok {
+		value = nil
+		_ = json.Unmarshal(raw, &value)
+	} else {
+		var object string
+		if json.Unmarshal(value["object"], &object) != nil || object != "error" {
+			return ""
+		}
+	}
+	var message string
+	_ = json.Unmarshal(value["message"], &message)
+	return message
 }
 
 // topLevelMessage reads the reason from error bodies that don't use the OpenAI

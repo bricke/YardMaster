@@ -204,12 +204,23 @@ func TestAdminKeyRotationAndApplyDuringBackoff(t *testing.T) {
 	var list struct {
 		Models []json.RawMessage
 		Data   []struct {
-			ID      string
-			Created *int64
-			OwnedBy string `json:"owned_by"`
+			ID          string
+			Created     *int64
+			OwnedBy     string `json:"owned_by"`
+			DisplayName string `json:"display_name"`
+			Type        string
 		}
+		FirstID   *string  `json:"first_id"`
+		LastID    *string  `json:"last_id"`
+		HasMore   *bool    `json:"has_more"`
+		ModelPool []string `json:"model_pool"`
 	}
 	if catalog.Code != 200 || json.Unmarshal(catalog.Body.Bytes(), &list) != nil || list.Models == nil || len(list.Models) != 0 || len(list.Data) != 2 || list.Data[0].ID != "first" || list.Data[0].Created == nil || list.Data[0].OwnedBy == "" {
 		t.Fatal("model list failed Codex or OpenAI schema checks")
+	}
+	last := list.Data[1].ID
+	if list.Data[0].DisplayName != "first" || list.Data[0].Type != "model" || list.FirstID == nil || *list.FirstID != "first" ||
+		list.LastID == nil || *list.LastID != last || list.HasMore == nil || *list.HasMore || len(list.ModelPool) != 2 || last < "first" {
+		t.Fatalf("model list failed Anthropic schema checks: %s", catalog.Body)
 	}
 }

@@ -27,9 +27,14 @@ type Invocation struct {
 	Batch    *usage.Batch
 }
 
+// ModelInfo is one /v1/models entry, in the shape switchyard-server returned.
 type ModelInfo struct {
 	ID            string `json:"id"`
+	CanonicalSlug string `json:"canonical_slug"`
+	Name          string `json:"name"`
+	DisplayName   string `json:"display_name"`
 	Object        string `json:"object"`
+	Type          string `json:"type"`
 	Created       int64  `json:"created"`
 	OwnedBy       string `json:"owned_by"`
 	ContextLength *int   `json:"context_length,omitempty"`
@@ -42,8 +47,10 @@ func (r *Registry) Models() ([]ModelInfo, *Failure) {
 	}
 	models := make([]ModelInfo, 0, len(model.Routes))
 	for _, route := range model.Routes {
-		models = append(models, ModelInfo{ID: route.ID, Object: "model", OwnedBy: "yardmaster", ContextLength: route.ContextWindow})
+		models = append(models, ModelInfo{ID: route.ID, CanonicalSlug: route.ID, Name: route.ID, DisplayName: route.ID,
+			Object: "model", Type: "model", OwnedBy: "yardmaster", ContextLength: route.ContextWindow})
 	}
+	slices.SortFunc(models, func(a, b ModelInfo) int { return strings.Compare(a.ID, b.ID) })
 	return models, nil
 }
 

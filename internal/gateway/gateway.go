@@ -73,7 +73,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models, "models": []any{}})
+		// The page fields match switchyard-server's model list. Codex requires "models";
+		// an empty list keeps its own catalog.
+		ids := make([]string, len(models))
+		for i, model := range models {
+			ids[i] = model.ID
+		}
+		var first, last any
+		if len(ids) != 0 {
+			first, last = ids[0], ids[len(ids)-1]
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models, "models": []any{},
+			"first_id": first, "last_id": last, "has_more": false, "default_model": first, "model_pool": ids})
 		return
 	}
 	if !routedPaths[r.URL.Path] || r.Method != http.MethodPost {
