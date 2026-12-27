@@ -6,13 +6,14 @@ Use the Docker image or [build the binary directly](#without-docker).
 ## Get the image
 
 Each release is published as `ghcr.io/bricke/yardmaster` for `linux/amd64` and `linux/arm64`,
-tagged with its version (`0.2.0`), its minor line (`0.2`) and `latest`; Docker picks the right one
-for the host. On amd64 it needs a CPU with AVX2 (Intel Haswell, AMD Zen or newer), on arm64 a
-Neoverse N1 or newer (AWS Graviton 2, Ampere Altra, NVIDIA Grace…), as Switchyard's own builds do.
+tagged with its version (`1.0.0`), its minor line (`1.0`) and `latest`; Docker picks the right one
+for the host. A pre-release such as `1.0.0-beta.1` gets only its own tag. On amd64 it needs a CPU
+with AVX2 (Intel Haswell, AMD Zen or newer), on arm64 a Neoverse N1 or newer (AWS Graviton 2,
+Ampere Altra, NVIDIA Grace…), as Switchyard's own builds do.
 Pin a version so an upgrade happens only when you choose it:
 
 ```bash
-docker pull ghcr.io/bricke/yardmaster:0.2
+docker pull ghcr.io/bricke/yardmaster:1.0.0-beta.1
 ```
 
 On `main`, the image build compiles the Switchyard WASM guest from a resolved SHA.
@@ -32,7 +33,7 @@ docker run -d --name yardmaster --restart unless-stopped \
   -p 8080:8080 -p 8443:8443 \
   -v yardmaster-data:/data \
   -e YARDMASTER_SECRET_KEY="$(openssl rand -base64 32)" \
-  ghcr.io/bricke/yardmaster:0.2
+  ghcr.io/bricke/yardmaster:1.0.0-beta.1
 docker logs yardmaster        # shows a one-time setup code
 ```
 
