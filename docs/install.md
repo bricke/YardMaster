@@ -16,6 +16,9 @@ Pin a version so an upgrade happens only when you choose it:
 docker pull ghcr.io/bricke/yardmaster:1.0.0-beta.1
 ```
 
+YardMaster 1.0 can't upgrade a 0.2 installation. To move from 0.2, remove the old container and its
+data volume, then install 1.0 and set it up again.
+
 On `main`, the image build compiles the Switchyard WASM guest from a resolved SHA.
 Set `SHA` to reproduce a specific build.
 
