@@ -21,13 +21,13 @@ image jobs use the same resolved Switchyard SHA.
 
 ## Releasing
 
-The release branch uses Switchyard Go bindings `v0.5.0` from the Go proxy. It drops the local
-module replacement and verifies the published guest and license files.
+The release branch `release/1.0` uses Switchyard Go bindings `v0.5.0` from the Go proxy. It
+drops the local module replacement and verifies the published guest and license files.
 Publishing a GitHub release runs
 `.github/workflows/release.yml`, which builds the image for `linux/amd64` and `linux/arm64`, each
 on its own native runner (no emulation), smoke-tests both, and pushes them to
-`ghcr.io/bricke/yardmaster` as one multi-platform image tagged `0.2.0`, `0.2` and `latest` (a
-pre-release such as `v0.3.0-rc.1` gets only its own tag). Running that workflow by hand from the
+`ghcr.io/bricke/yardmaster` as one multi-platform image tagged `1.0.0`, `1.0` and `latest` (a
+pre-release such as `v1.0.0-beta.1` gets only its own tag). Running that workflow by hand from the
 Actions tab, on any branch, builds and tests both platforms without pushing, and keeps each image
 for a day as a download, to try on real hardware (`gh run download <run> -n image-linux-arm64`, then
 `docker load < yardmaster-linux-arm64.tar.gz`).
